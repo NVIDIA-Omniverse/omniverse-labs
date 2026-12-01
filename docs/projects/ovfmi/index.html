@@ -30,7 +30,7 @@
         </div>
         <nav class="header-links" aria-label="Site">
           <a
-            href="https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/ovfmi"
+            href="https://github.com/NVIDIA-Omniverse/ovfmi"
             target="_blank"
             rel="noopener noreferrer"
           >Project on GitHub</a>
@@ -41,7 +41,7 @@
 
     <article class="article-wrap">
       <header class="article-hero">
-        <p class="article-kicker">Project</p>
+        <p class="article-kicker">Graduated project</p>
         <h1 class="article-title">ovfmi</h1>
         <p class="article-deck">
           FMI/SSP co-simulation for OpenUSD digital twins — load behavior models from a USD stage,
@@ -60,6 +60,16 @@
       </header>
 
       <div class="prose">
+        <div class="callout">
+          <p>
+            <strong>ovfmi has graduated from Omniverse Labs.</strong>
+            Source, current documentation, releases, and issue tracking now live in
+            <a href="https://github.com/NVIDIA-Omniverse/ovfmi">NVIDIA-Omniverse/ovfmi</a>.
+            The overview below describes the historical Labs version; follow the
+            <a href="https://github.com/NVIDIA-Omniverse/ovfmi#getting-started">standalone repository's setup instructions</a>
+            for current requirements and supported backends.
+          </p>
+        </div>
         <p>
           <strong>ovfmi</strong> is a reusable, USD-native library that adds behavior to industrial
           digital twins by binding <strong>FMI</strong> co-simulation models to OpenUSD scenes through a
@@ -77,7 +87,7 @@
         </p>
 
         <p>
-          This is a pre-release Omniverse Labs project (ovfmi 0.2.0). APIs and the USD-FMI schema may change.
+          This archived overview describes ovfmi 0.2.0 as originally incubated in Omniverse Labs.
         </p>
 
         <h2>What you can do</h2>
@@ -99,28 +109,12 @@
           <li>Git with Git LFS, and a C++17 compiler to build the demo FMUs</li>
         </ul>
 
-        <h2>Fast start</h2>
-        <ol>
-          <li>
-            Clone
-            <a
-              href="https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/ovfmi"
-              target="_blank"
-              rel="noopener noreferrer"
-            >projects/ovfmi</a>
-            and install the NVIDIA runtime packages (<code>ovrtx</code>, <code>ovstage</code>, <code>ovphysx</code>)
-            into your base Python environment.
-          </li>
-          <li>
-            From the project directory, run the demo setup:
-            <code>bash demoapp/setup.sh</code> (Linux) or
-            <code>powershell -ExecutionPolicy Bypass -File demoapp\setup.ps1</code> (Windows).
-          </li>
-          <li>
-            Launch a demo, for example:
-            <code>demoapp/.venv/bin/python demoapp/main.py demoapp/usd/fmi_parser_test.usda</code>
-          </li>
-        </ol>
+        <h2>Getting started</h2>
+        <p>
+          Follow the current
+          <a href="https://github.com/NVIDIA-Omniverse/ovfmi#getting-started">getting-started guide</a>
+          in the standalone repository to install dependencies and run the demos.
+        </p>
 
         <p>
           The first ovrtx run can take several minutes while shaders compile; later runs reuse the cache.
@@ -147,22 +141,22 @@
 
         <h2>Repository path</h2>
         <p>
-          Full source, schema docs, architecture notes, and demos live in the project folder:
+          Full source, schema docs, architecture notes, and demos now live in the standalone repository:
         </p>
 
         <div class="callout">
           <p>
             <strong>Clone and explore:</strong>
             <a
-              href="https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/ovfmi"
+              href="https://github.com/NVIDIA-Omniverse/ovfmi"
               target="_blank"
               rel="noopener noreferrer"
-            ><code>projects/ovfmi/</code></a>
+            ><code>NVIDIA-Omniverse/ovfmi</code></a>
           </p>
           <p>
             Schema reference:
             <a
-              href="https://github.com/nvidia-omniverse/omniverse-labs/blob/main/projects/ovfmi/docs/USD-FMI-SCHEMA.md"
+              href="https://github.com/NVIDIA-Omniverse/ovfmi/blob/main/docs/USD-FMI-SCHEMA.md"
               target="_blank"
               rel="noopener noreferrer"
             >USD-FMI Schema</a>

@@ -139,7 +139,7 @@
     {
       "slug": "ovfmi",
       "title": "ovfmi",
-      "subtitle": "FMI/SSP co-simulation for OpenUSD digital twins \u2014 FMPy, ovrtx rendering, optional ovphysx.",
+      "subtitle": "FMI/SSP co-simulation for OpenUSD digital twins \u2014 graduated to a standalone library.",
       "type": "project",
       "status": "partial",
       "date": "2026-08-04",
@@ -149,10 +149,9 @@
         "#76b900"
       ],
       "featured": false,
-      "source": "projects/ovfmi",
       "links": {
         "page": "projects/ovfmi/",
-        "repo": "https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/ovfmi"
+        "repo": "https://github.com/NVIDIA-Omniverse/ovfmi"
       }
     },
     {
