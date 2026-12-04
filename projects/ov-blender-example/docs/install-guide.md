@@ -20,6 +20,25 @@ ZIP in Blender's **Install from Disk** dialog.
 
 If the release includes `SHA256SUMS`, use it to check that your download is intact.
 
+## Update from an older version
+
+Before running the installer on Windows:
+
+1. If the older extension still loads, open its preferences and choose
+   **Remove Runtime**. This prevents runtime files under `%ProgramData%` from
+   being left behind.
+2. Close Blender.
+3. Check:
+
+```text
+C:\Users\[USERNAME]\AppData\Roaming\Blender Foundation\Blender\5.2\extensions\user_default
+```
+
+If an older `ovrtx_blender_example` extension folder is present, delete that
+folder before continuing. Do not delete the `user_default` folder or any other
+extensions it contains. If the older extension does not load, skip **Remove
+Runtime** and delete the extension folder as a fallback.
+
 ## 2. Run the installer
 
 Open a terminal in the extracted folder. Replace the example path with the location

@@ -59,6 +59,16 @@
 <h2 id="1-extract-the-platform-package">1. Extract the platform package</h2>
 <p>Extract the release ZIP into a folder. Keep its files together: the installer needs both the add-on ZIP and the matching runtime ZIP. Do not select the outer release ZIP in Blender's <strong>Install from Disk</strong> dialog.</p>
 <p>If the release includes <code>SHA256SUMS</code>, use it to check that your download is intact.</p>
+<h2 id="update-from-an-older-version">Update from an older version</h2>
+<p>Before running the installer on Windows:</p>
+<ol type="1">
+<li>If the older extension still loads, open its preferences and choose <strong>Remove Runtime</strong>. This prevents runtime files under <code>%ProgramData%</code> from being left behind.</li>
+<li>Close Blender.</li>
+<li>Check:</li>
+</ol>
+<pre><code>C:\Users\[USERNAME]\AppData\Roaming\Blender Foundation\Blender\5.2\extensions\user_default
+</code></pre>
+<p>If an older <code>ovrtx_blender_example</code> extension folder is present, delete that folder before continuing. Do not delete the <code>user_default</code> folder or any other extensions it contains. If the older extension does not load, skip <strong>Remove Runtime</strong> and delete the extension folder as a fallback.</p>
 <h2 id="2-run-the-installer">2. Run the installer</h2>
 <p>Open a terminal in the extracted folder. Replace the example path with the location of your Blender executable. Keep the quotation marks if the path contains spaces.</p>
 <p><strong>Windows — Command Prompt:</strong></p>
