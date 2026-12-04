@@ -10,7 +10,7 @@ or visitor data.
 
 On Windows, run `scripts/launch_ov_library_lab.bat`; on Linux, run
 `bash scripts/launch_ov_library_lab.sh`. The launcher downloads the three archives
-from the versioned [GitHub release](https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/tag/ov-library-playground-assets-v0.14.0-rc.2), verifies their SHA-256
+from the versioned [GitHub release](https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/tag/ov-library-playground-assets-v0.14.0), verifies their SHA-256
 hashes and manifests, and installs them before the app starts. No GitHub account,
 Git LFS or geometry-conversion tools are required. Interrupted downloads resume;
 later launches reuse verified local files.

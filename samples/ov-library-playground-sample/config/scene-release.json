@@ -13,7 +13,7 @@
     "revision": "r48-wayfinding-landscape",
     "directory": "nvidia-campus-r48-portable-provenance",
     "prepared": true,
-    "url": "https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/download/ov-library-playground-assets-v0.14.0-rc.2/nvidia-campus-r48-portable-provenance.zip"
+    "url": "https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/download/ov-library-playground-assets-v0.14.0/nvidia-campus-r48-portable-provenance.zip"
   },
   "guide": {
     "filename": "lab-guide.zip",
@@ -23,6 +23,6 @@
     "manifest": "asset-manifest.json",
     "manifest_sha256": "c5b28277da5ea923f06d59e1482673c881dcc12888bb048a245f64ac7b4f3e30",
     "entry": "GTCB_Avatar.usda",
-    "url": "https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/download/ov-library-playground-assets-v0.14.0-rc.2/lab-guide.zip"
+    "url": "https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/download/ov-library-playground-assets-v0.14.0/lab-guide.zip"
   }
 }

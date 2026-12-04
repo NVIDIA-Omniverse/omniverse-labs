@@ -112,7 +112,7 @@ requirements, and troubleshooting.
    Linux prints setup progress in the terminal. Later launches reuse installed files.
 
 The campus, robot guide and prepared exhibits download automatically from
-versioned [GitHub Release assets](https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/tag/ov-library-playground-assets-v0.14.0-rc.2). No GitHub account is needed.
+versioned [GitHub Release assets](https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/tag/ov-library-playground-assets-v0.14.0). No GitHub account is needed.
 See [scene asset setup](docs/SCENE_ASSETS.md) for checksums and manual downloads.
 
 Dependencies and saved data are stored in `.ov_library_lab_runtime/`. Setup
