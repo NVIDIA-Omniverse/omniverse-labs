@@ -18,6 +18,7 @@ omniverse_libraries:
 omniverse_library_version_min: null
 tested_platforms:
   - Windows
+  - Linux
 tags:
   - usd
   - interactive
@@ -65,27 +66,50 @@ The launcher installs these versions:
 Supporting dependencies include Newton 1.6.1, Warp 1.17.0, and OpenUSD
 (`usd-core`) 26.8. Complete dependency versions and checksums are in the
 [main](config/requirements-win.lock), [Newton](config/requirements-newton-win.lock),
-and [Package](config/requirements-package-win.lock) lock files.
+and [Package](config/requirements-package-win.lock) Windows lock files. Linux uses
+the corresponding [main](config/requirements-linux.lock),
+[Newton](config/requirements-newton-linux.lock), and
+[Package](config/requirements-package-linux.lock) locks with the same library versions.
 
-## Prerequisites
+## System requirements
 
-- Windows x64 and an NVIDIA RTX GPU.
-- 20 GB of free disk space for libraries, scene assets, and caches.
-- Internet access to GitHub, PyPI, pypi.nvidia.com, and Hugging Face during setup.
+| Requirement | Windows | Linux |
+| --- | --- | --- |
+| Operating system | Windows 11 x64 | Ubuntu 24.04 x86_64 |
+| Graphics | NVIDIA RTX-capable GPU and working NVIDIA graphics driver | NVIDIA RTX-capable GPU and NVIDIA driver with OpenGL and Vulkan support |
+| GPU memory | 24 GB or more recommended | 24 GB or more recommended |
+| Desktop | Windows desktop | X11 graphical desktop, local or GPU-backed remote desktop |
+| Setup tools | None; the launcher installs Python and dependencies | Bash and system Python 3.11 or newer; the launcher installs a private Python runtime and dependencies |
 
-The launcher installs Python and all dependencies. No preinstalled Python or
-developer tools are required. Hardware validation currently covers Windows 11
-with an RTX PRO 5000 Blackwell laptop GPU and 24 GB VRAM; other GPU configurations
-have not been validated.
+Allow 20 GB of free disk space for libraries, scene assets, and caches, and
+internet access to GitHub, PyPI, pypi.nvidia.com, and Hugging Face during setup.
+The full campus and robot sensors have not been validated on GPUs with less
+than 24 GB VRAM. A system CUDA toolkit is not required.
+
+All eight experiences have been validated on Windows 11 with an RTX PRO 5000
+Blackwell laptop GPU (24 GB), and Ubuntu 24.04 with an NVIDIA L40 (48 GB).
+Linux startup and viewport updates have also been confirmed on a workstation
+with Intel integrated graphics and an RTX PRO 6000. The Linux launcher selects
+NVIDIA graphics automatically through PRIME render offload.
+
+macOS, ARM64, WSL, containers, and Wayland-only sessions are not supported by
+this sample. See [Linux setup](docs/LINUX.md) for driver details, remote desktop
+requirements, and troubleshooting.
 
 ## Setup
 
 1. Open `samples/ov-library-playground-sample/` in your cloned repository, or
    extract the sample to a writable folder.
-2. Double-click `scripts/launch_ov_library_lab.bat`.
+2. On Windows, double-click `scripts/launch_ov_library_lab.bat`. On Linux, run
+   the following in a terminal within your graphical desktop:
+
+   ```bash
+   bash scripts/launch_ov_library_lab.sh
+   ```
+
 3. Wait while the launcher downloads the pinned libraries and scene assets,
-   verifies them, and prepares RTX shaders. It displays progress and recovery
-   options. Later launches reuse the installed files.
+   verifies them, and prepares RTX shaders. Windows displays a setup window;
+   Linux prints setup progress in the terminal. Later launches reuse installed files.
 
 The campus, robot guide and prepared exhibits download automatically from
 versioned [GitHub Release assets](https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/tag/ov-library-playground-assets-v0.14.0-rc.2). No GitHub account is needed.
@@ -93,7 +117,8 @@ See [scene asset setup](docs/SCENE_ASSETS.md) for checksums and manual downloads
 
 Dependencies and saved data are stored in `.ov_library_lab_runtime/`. Setup
 does not change your system Python or PATH. Later launches reuse the installed
-files. Keep the runtime folder when updating to preserve saved revisions.
+files. Keep the runtime folder when updating to preserve saved revisions. Use
+a separate runtime folder for each operating system.
 
 See [first visit and troubleshooting](docs/CUSTOMER_GUIDE.md) for help.
 

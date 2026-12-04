@@ -9,14 +9,15 @@ import subprocess
 import threading
 import time
 from .owned_process import OwnedProcess
+from .platform_paths import worker_python
 
 
 class LibraryWorker:
     def __init__(self, runtime_root, name, environment=None):
         self.root, self.name = Path(runtime_root), name
-        self.python = self.root/f'{environment or name}-env/Scripts/python.exe'
+        self.python = worker_python(self.root, environment or name)
         if not self.python.is_file():
-            raise RuntimeError('Install the new rooms with tools/setup_extended_libraries.ps1.')
+            raise RuntimeError('The library environment is missing. Run the application launcher to install it.')
         self.requests, self.results = queue.Queue(), queue.Queue()
         self.stop = threading.Event()
         self.process = None

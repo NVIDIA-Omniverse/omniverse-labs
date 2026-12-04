@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run with <runtime>/newton-env/Scripts/python.exe; CPU, no gallery required."""
+"""Run with the newton-env interpreter; CPU, no gallery required. See README.md."""
 from pathlib import Path
 import sys
 

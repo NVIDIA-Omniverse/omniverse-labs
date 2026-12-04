@@ -13,11 +13,25 @@ The Lab uses NVIDIA's public [SimReady dataset](https://huggingface.co/datasets/
 
 ## Install and repair
 
-The normal setup and Repair flows call `tools/setup_simready.py`. To install just the props, use Python 3.12 or the library environment's Python:
+The Windows and Linux launchers install the same prepared exhibits. Use Repair
+in the Windows launcher, or `bash scripts/launch_ov_library_lab.sh --repair`
+on Linux, to verify the installed files.
+
+To install only the props after initial setup, run the command for your platform
+from the sample folder. For the default runtime location, on Windows:
 
 ```powershell
-& "$RuntimeRoot/libraries-env/Scripts/python.exe" tools/setup_simready.py --runtime-root $RuntimeRoot
+& ".ov_library_lab_runtime/libraries-env/Scripts/python.exe" tools/setup_simready.py --runtime-root .ov_library_lab_runtime
 ```
+
+On Linux:
+
+```bash
+.ov_library_lab_runtime/libraries-env/bin/python tools/setup_simready.py --runtime-root .ov_library_lab_runtime
+```
+
+If you selected a custom runtime location, replace `.ov_library_lab_runtime` in
+both paths with that location.
 
 Setup downloads the pinned ZIP from the public URL in `config/prepared-exhibit-release.json`. For manual installation, place that ZIP in `data/scene-archives/`, or pass `--archive PATH_TO_ZIP`. The archive is approximately 302 MiB, compared with approximately 840 MiB for the original source downloads. Extracted assets occupy approximately 323 MiB.
 

@@ -5,6 +5,7 @@
 *.yml text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
+*.sh text eol=lf
 *.usdc binary
 *.png binary
 *.mp4 binary

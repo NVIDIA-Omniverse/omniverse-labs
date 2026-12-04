@@ -16,5 +16,7 @@ where indicated. Read each file for its arguments and output locations.
 | asset_package.py | Package creation and file verification | package-env |
 
 For example, use `RUNTIME/libraries-env/Scripts/python.exe physics_drop.py` on
-Windows. Set the runtime and output options documented in each example. The
+Windows, or `RUNTIME/libraries-env/bin/python physics_drop.py` on Linux. Use the
+corresponding `newton-env` or `package-env` interpreter for those examples.
+Set the runtime and output options documented in each example. The
 application's **i → Example code** opens these same sources.

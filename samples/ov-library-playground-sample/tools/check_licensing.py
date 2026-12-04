@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-CODE_SUFFIXES = {'.py', '.ps1', '.bat', '.cjs', '.js', '.yml', '.yaml'}
+CODE_SUFFIXES = {'.py', '.ps1', '.bat', '.sh', '.cjs', '.js', '.yml', '.yaml'}
 COPYRIGHT = 'SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.'
 LICENSE_ID = 'SPDX-License-Identifier: Apache-2.0'
 REQUIRED = ('LICENSE', 'NOTICE', 'CONTRIBUTING.md', 'THIRD_PARTY_NOTICES.md', 'docs/LICENSING.md')

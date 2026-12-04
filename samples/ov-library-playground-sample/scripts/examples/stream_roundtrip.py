@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Send a known RGBA frame and a return command over real ovstream shared memory.
 
-Run with libraries-env/Scripts/python.exe. This local transport example reuses
+Run with the libraries-env interpreter. This local transport example reuses
 the application's adapter; it does not start a network server or RTX renderer.
 Read source/nvidia/ov_library_lab/stream_transport.py for the SDK calls.
 """

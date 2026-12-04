@@ -6,7 +6,7 @@ customer content, credentials, or identifiable people in screenshots.
 
 - **Build ID / version:** Settings > Build
 - **Date:**
-- **Windows / GPU / VRAM / driver:**
+- **Operating system / GPU / VRAM / driver:**
 - **Screen resolution / scaling / laptop or external display:**
 - **Quality preset / first install or update:**
 - **Room and task:**

@@ -105,6 +105,13 @@ The archive checksum matches the pinned uv catalog, and its interpreter and
 license files match the installed runtime. Preserve `LICENSE.txt` and bundled
 component notices with the downloaded distribution.
 
+The Linux x86_64 launcher also installs CPython 3.12.14 using the pinned uv
+0.12.18 catalog. Its bootstrap archive URL and checksum are recorded separately
+in `config/bootstrap-linux.json`. Preserve the Python distribution's license
+files and bundled-component notices, as well as the licenses shipped in the
+Linux SDK wheels. Linux dependency archive hashes are in the three `*-linux.lock`
+files; Windows wheel hashes do not describe the Linux distributions.
+
 Optional Node.js/sharp icon authoring is not part of normal app installation.
 Keep bundled-component notices with any redistributed binary or offline bundle.
 Third-party asset notices and nested license files are listed above; these SDK

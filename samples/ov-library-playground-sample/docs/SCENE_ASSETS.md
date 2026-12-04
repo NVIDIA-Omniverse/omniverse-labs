@@ -1,13 +1,15 @@
 # Scene assets
 
-The default experience uses the R48 campus, its matching navigation data, the
+Windows and Linux use the same scene archives. The default experience uses the
+R48 campus, its matching navigation data, the
 lighting corrections and the robot guide. Detailed exhibit models come from
 NVIDIA's SimReady dataset. These archives contain artwork, not SDK installations
 or visitor data.
 
 ## Automatic setup
 
-Run `scripts/launch_ov_library_lab.bat`. The launcher downloads the three archives
+On Windows, run `scripts/launch_ov_library_lab.bat`; on Linux, run
+`bash scripts/launch_ov_library_lab.sh`. The launcher downloads the three archives
 from the versioned [GitHub release](https://github.com/NVIDIA-Omniverse/omniverse-labs/releases/tag/ov-library-playground-assets-v0.14.0-rc.2), verifies their SHA-256
 hashes and manifests, and installs them before the app starts. No GitHub account,
 Git LFS or geometry-conversion tools are required. Interrupted downloads resume;
@@ -37,15 +39,17 @@ regular launcher. It verifies and installs these local archives using the same
 checks as automatic downloads. If a checksum does not match, move that file
 aside and download the pinned version again.
 
-With Python 3.12 already available, the asset installers can also run directly:
+With Python 3.12 already available, the asset installers can also run directly.
+These commands work in PowerShell or Bash when `python` selects Python 3.12:
 
-```powershell
+```text
 python tools/setup_scene.py --archive "PATH_TO_CAMPUS_ZIP" --guide-archive "PATH_TO_GUIDE_ZIP"
 python tools/setup_simready.py --runtime-root .ov_library_lab_runtime --archive "PATH_TO_PREPARED_EXHIBITS_ZIP"
 ```
 
 If using a different runtime folder, pass the same `--runtime-root` to the
-installers and `-RuntimeRoot` to `tools/launch.ps1`. Existing edited campus and
+installers, and use `-RuntimeRoot` with `tools/launch.ps1` or `--runtime-root`
+with the Linux launcher. Existing edited campus and
 guide artwork is preserved; verification reports changes instead of overwriting
 them. Prepared-exhibit replacements preserve prior files in a backup directory.
 
@@ -70,7 +74,7 @@ R48 archive. `tools/package_portable_assets.py` accepts that reviewed archive an
 the original prepared-exhibit archive, verifies their hashes, rewrites only the
 reviewed provenance fields, and produces new archives and a verification report:
 
-```powershell
+```text
 python tools/package_portable_assets.py --campus PROVENANCE_R48_ZIP --exhibits PREPARED_EXHIBITS_ZIP --output NEW_OUTPUT_DIRECTORY
 ```
 

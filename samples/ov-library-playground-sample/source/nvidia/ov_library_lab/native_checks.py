@@ -97,6 +97,18 @@ async def run_checks(lab):
     lab.go_to('rendering')
     assert w.render_subject=='lidar'
     await capture('rtx-default-robot')
+    assert lab.lidar_engine.ready and not lab.lidar_engine.error, lab.lidar_engine.error
+    sensor = w.lidar
+    assert sensor.readout.frames > 0 and len(sensor.readout.points) > 0
+    assert np.isfinite(sensor.readout.points).all()
+    assert set(sensor.camera_pixels) == {'front', 'rear'}
+    for name, pixels in sensor.camera_pixels.items():
+        assert pixels[:, :, :3].std() > 5, name+' camera is blank'
+        Image.fromarray(pixels).save(out/('rtx-sensor-'+name+'.png'))
+    assert not np.array_equal(sensor.camera_pixels['front'], sensor.camera_pixels['rear'])
+    passed('ovrtx native LiDAR returns and two distinct fisheye images',
+           returns=len(sensor.readout.points), scans=sensor.readout.frames,
+           ordinal=sensor.camera_capture['ordinal'])
     lab.set_render_subject('robots')
     await capture('rtx-robots')
     lab.set_render_subject('car')

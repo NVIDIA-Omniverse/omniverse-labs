@@ -5,6 +5,15 @@ the source to build on what you learned.
 
 ## Highlights
 
+- Linux startup now requests NVIDIA PRIME offload before loading graphics
+  libraries, addressing a frozen viewport reported when the desktop selected
+  Intel integrated graphics. Explicit graphics overrides are preserved.
+
+- Added an Ubuntu 24.04 x86_64 launcher with verified downloads, separate Linux
+  dependency locks, and native validation of all eight public experiences on
+  an NVIDIA L40. Library versions and the campus artwork are unchanged. See
+  [Linux setup](LINUX.md) for desktop requirements and first-launch timing.
+
 - The initial release has eight active library demonstrations. The campus
   preview keeps two unused galleries with Coming soon plaques and removes the
   arcade cabinet. Source and installer inventories omit the deferred integrations.
@@ -35,9 +44,17 @@ from the public GitHub release. Manual installation is described in
 [scene asset setup](SCENE_ASSETS.md). Missing artwork stops setup instead of
 selecting the old procedural scene.
 
-Windows x64 with an NVIDIA RTX GPU is the validated platform. Testing has used
-one RTX PRO 5000 Blackwell laptop with 24 GB of GPU memory. Lower-memory devices,
-different GPU generations and physical mixed-monitor handoff remain unvalidated.
+The sample runs on Windows 11 x64 and Ubuntu 24.04 x86_64 with an NVIDIA
+RTX-capable GPU. 24 GB or more VRAM is recommended; allow 20 GB of free disk
+space. Linux requires Bash, system Python 3.11 or newer, and an X11 graphical
+desktop. See [system requirements](../README.md#system-requirements).
+
+Validation covers Windows 11 with an RTX PRO 5000 Blackwell laptop (24 GB),
+and Ubuntu 24.04 x86_64 with an NVIDIA L40 (48 GB), driver 595.58.03 and an X11/DCV
+desktop. Startup and viewport updates have also been confirmed on an
+Intel/RTX PRO 6000 Linux workstation with automatic PRIME selection; that check
+does not cover every room. Lower-memory devices, other configurations and physical
+mixed-monitor handoff remain unvalidated.
 First launch can take time to prepare shaders and sensors. The multi-sensor
 scene uses additional GPU memory. Live performance remains below a consistent
 30 fps on the reference laptop at Balanced quality; recorded video cadence is

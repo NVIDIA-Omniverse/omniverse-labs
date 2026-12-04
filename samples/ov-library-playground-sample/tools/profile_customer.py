@@ -62,6 +62,49 @@ async def measure(args):
                        'update_cpu': summary(updates)}
                 report['runs'].append(run)
                 print(json.dumps(run), flush=True)
+        if args.screenshots:
+            # Read the displayed UI texture, not the renderer's source buffer:
+            # submission counters alone cannot detect a frozen upload path.
+            import numpy as np
+            from PIL import Image
+            from omni.ui import _ui
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            lab.keys.clear()
+            lab.go_to('lobby')
+            async def tick():
+                frame = await ui.next_frame()
+                lab.update(frame.dt)
+            async def capture(name):
+                path = args.output.parent/('live-'+name+'.png')
+                assert _ui._schedule_screenshot(str(path))
+                await ui.next_frame()
+                assert _ui._poll_screenshot_done()
+                image = Image.open(path).convert('RGB')
+                scale = image.width/ui.Workspace.get_main_window_width()
+                widget = lab.viewport.widget
+                x, y = widget.screen_position_x, widget.screen_position_y
+                box = tuple(round(v*scale) for v in (x, y, x+widget.computed_width, y+widget.computed_height))
+                return np.asarray(image.crop(box)).astype(float)
+            end = time.perf_counter()+2
+            while time.perf_counter() < end:
+                await tick()
+            before = await capture('before-turn')
+            gpu_frames = lab.viewport.gpu_frames
+            lab.keys = {Key.RIGHT}
+            end = time.perf_counter()+.6
+            while time.perf_counter() < end:
+                await tick()
+            lab.keys.clear()
+            end = time.perf_counter()+2
+            while time.perf_counter() < end:
+                await tick()
+            after = await capture('after-turn')
+            difference = float(np.abs(after-before).mean())
+            assert difference > 2, 'The displayed viewport did not change after camera movement'
+            report['display_check'] = {'mean_pixel_change': difference,
+                'gpu_frames_during_turn': lab.viewport.gpu_frames-gpu_frames,
+                'method': 'Two screenshots of the presented UI viewport before and after a turn.'}
+            print(json.dumps(report['display_check']), flush=True)
         if args.actions:
             lab.keys.clear()
             async def until(predicate,timeout=10.):
@@ -109,6 +152,7 @@ if __name__ == '__main__':
     parser.add_argument('--cpu-display', action='store_true', help='Use CPU image transfer for a controlled A/B comparison.')
     parser.add_argument('--ui-fps', type=float, default=60.)
     parser.add_argument('--actions', action='store_true', help='Also measure navigation, room entry and PhysX startup through the live loop.')
+    parser.add_argument('--screenshots', action='store_true', help='Also verify that camera motion changes the displayed viewport pixels.')
     args = parser.parse_args()
     ui.init('Live customer performance check', width=1600, height=1000, max_fps=args.ui_fps)
     try:

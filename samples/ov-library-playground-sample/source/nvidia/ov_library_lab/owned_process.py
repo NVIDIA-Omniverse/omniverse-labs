@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Windows venv redirectors spawn a child. Track and close that owned tree."""
+"""Own SDK workers, including the extra Windows venv redirector process."""
 import ctypes
 from ctypes import wintypes as w
+import os
 import subprocess
 import threading
 
@@ -41,6 +42,11 @@ class OwnedProcess:
         self.child_handles = {}
         self._lock = threading.RLock()
         self._released = False
+        self.kernel = None
+        # POSIX venv interpreters run directly in the Popen child. They have no
+        # Windows redirector and must never enter the Win32 process API.
+        if os.name != 'nt':
+            return
         self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         self.kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
         self.kernel.OpenProcess.restype = w.HANDLE
@@ -57,6 +63,8 @@ class OwnedProcess:
             return False
         if pid == self.pid:
             return True
+        if self.kernel is None:
+            return False
         # Keep real handles, not stale PIDs, so shutdown cannot hit a reused PID.
         if pid not in self.child_handles and self.poll() is None and pid in children(self.pid):
             handle = self.kernel.OpenProcess(0x100001, False, pid)  # synchronize + terminate
@@ -76,6 +84,13 @@ class OwnedProcess:
 
     def _terminate(self):
         if self._released:
+            return
+        if self.kernel is None:
+            # Popen checks the child state before signalling. Do not enumerate
+            # or kill other user processes by name or by a stale saved PID.
+            if self.poll() is None:
+                self.process.kill()
+                self.process.wait(timeout=5)
             return
         if self.poll() is None:
             for pid in children(self.pid):

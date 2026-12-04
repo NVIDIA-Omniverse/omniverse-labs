@@ -1,0 +1,9 @@
+{
+  "uv_version": "0.12.18",
+  "filename": "uv-x86_64-unknown-linux-gnu.tar.gz",
+  "url": "https://github.com/astral-sh/uv/releases/download/0.12.18/uv-x86_64-unknown-linux-gnu.tar.gz",
+  "sha256": "89eadd7c76fc063887959510d5ba0ab1264dfd5f1143b925ddb73021a40acf16",
+  "bytes": 19798687,
+  "member": "uv-x86_64-unknown-linux-gnu/uv",
+  "python": "3.12.14"
+}

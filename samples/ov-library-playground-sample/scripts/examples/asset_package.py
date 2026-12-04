@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run with <runtime>/package-env/Scripts/python.exe; local files, no GPU."""
+"""Run with the package-env interpreter; local files, no GPU. See README.md."""
 import asyncio
 from pathlib import Path
 import tempfile

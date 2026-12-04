@@ -3,7 +3,7 @@
     "title": "Omniverse Labs",
     "tagline": "Early Omniverse experiments you can run, fork, and learn from.",
     "description": "A Sketchpad built by NVIDIA Omniverse Teams \u2014 early samples, prototypes, and write-ups for developers exploring Omniverse.",
-    "dataVersion": "20261118-ovd-viewer"
+    "dataVersion": "20261204"
   },
   "projects": [
     {
@@ -139,7 +139,7 @@
     {
       "slug": "ovfmi",
       "title": "ovfmi",
-      "subtitle": "FMI/SSP co-simulation for OpenUSD digital twins \u2014 FMPy, ovrtx rendering, optional ovphysx.",
+      "subtitle": "FMI/SSP co-simulation for OpenUSD digital twins \u2014 graduated to a standalone library.",
       "type": "project",
       "status": "partial",
       "date": "2026-08-04",
@@ -149,10 +149,9 @@
         "#76b900"
       ],
       "featured": false,
-      "source": "projects/ovfmi",
       "links": {
         "page": "projects/ovfmi/",
-        "repo": "https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/ovfmi"
+        "repo": "https://github.com/NVIDIA-Omniverse/ovfmi"
       }
     },
     {
@@ -213,7 +212,7 @@
     {
       "slug": "ov-library-playground",
       "title": "Omniverse Libraries Playground",
-      "subtitle": "Explore eight libraries through hands-on 3D examples, from robot sensors and physics to shared scene data.",
+      "subtitle": "Explore eight libraries through hands-on 3D examples on Windows and Linux, from robot sensors and physics to shared scene data.",
       "type": "sample",
       "status": "working",
       "date": "2026-11-05",

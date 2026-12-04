@@ -391,7 +391,9 @@ def show_example(lab, key):
         with ui.VStack(spacing=10):
             lab._label('From experiment to your application', 23)
             interpreter = key+'-env' if key in ('newton','package') else 'libraries-env'
-            lab._label(f'Run this example with {interpreter}/Scripts/python.exe in your runtime. See scripts/examples/README.md for commands and expected results.', 14, MUTED)
+            from .platform_paths import environment_python
+            executable = environment_python(interpreter).as_posix()
+            lab._label(f'Run this example with {executable} in your runtime. See scripts/examples/README.md for commands and expected results.', 14, MUTED)
             with ui.HStack(height=34, spacing=8):
                 lab._label(path.name, 15)
                 lab.example_copy = ui.Button('Copy code', width=130, clicked_fn=copy_code)

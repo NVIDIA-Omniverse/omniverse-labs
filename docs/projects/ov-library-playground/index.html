@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Omniverse Libraries Playground — Omniverse Labs</title>
-    <meta name="description" content="Explore eight Omniverse libraries through an interactive 3D campus. Try robot sensors, physics, shared scene data and more, then inspect the source to build your own applications." />
+    <meta name="description" content="Explore eight Omniverse libraries in an interactive 3D campus on Windows or Linux. Try robot sensors, physics and shared scene data, then build on the source." />
     <link rel="stylesheet" href="../../assets/css/main.css" />
     <script type="text/javascript">
     if (location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
@@ -44,6 +44,7 @@
         <p class="article-deck">Explore Omniverse libraries through hands-on examples. Try their features, discover where they fit your use case, and follow the code to build something of your own.</p>
         <div class="article-meta">
           <span>Eight interactive library showcases</span>
+          <span>Windows and Linux</span>
           <span>November 2026</span>
         </div>
         <a href="../../assets/images/articles/ov-library-playground/atrium.webp" aria-label="View full-size image of the Playground atrium">
@@ -105,9 +106,16 @@
 
         <h2>From exploring to building</h2>
         <p>The Playground is also a sample you can study and extend. Each room includes example-code access so you can see how its features are implemented. Use the examples as starting points for your own interfaces, scenes and workflows.</p>
+        <h2 id="system-requirements">Run on Windows or Linux</h2>
+        <p>Use an NVIDIA RTX-capable GPU with 24 GB or more VRAM recommended and 20 GB of free disk space. The full campus and robot sensors have been validated on 24 GB and 48 GB GPUs.</p>
+        <ul>
+          <li><strong>Windows 11 x64:</strong> double-click <code>scripts/launch_ov_library_lab.bat</code>. The launcher installs Python and the dependencies.</li>
+          <li><strong>Ubuntu 24.04 x86_64:</strong> run <code>bash scripts/launch_ov_library_lab.sh</code> from an X11 desktop terminal. Setup needs Bash and system Python 3.11 or newer, plus an NVIDIA driver with OpenGL and Vulkan support.</li>
+        </ul>
+        <p>Both launchers download the libraries and the same campus, guide and exhibit assets automatically. Internet access is needed during setup. The first launch prepares shaders and sensors; subsequent launches reuse the installed files and caches.</p>
         <div class="callout">
           <p><strong><a href="https://github.com/NVIDIA-Omniverse/omniverse-labs/tree/main/samples/ov-library-playground-sample">Explore the sample on GitHub →</a></strong></p>
-          <p>Setup instructions and hardware requirements are in the <a href="https://github.com/NVIDIA-Omniverse/omniverse-labs/blob/main/samples/ov-library-playground-sample/README.md">README</a>. The application runs on Windows with a compatible NVIDIA RTX GPU.</p>
+          <p>See the <a href="https://github.com/NVIDIA-Omniverse/omniverse-labs/blob/main/samples/ov-library-playground-sample/README.md">README</a> for system requirements and setup, or the <a href="https://github.com/NVIDIA-Omniverse/omniverse-labs/blob/main/samples/ov-library-playground-sample/docs/LINUX.md">Linux guide</a> for desktop configuration and troubleshooting.</p>
         </div>
       </div>
     </article>

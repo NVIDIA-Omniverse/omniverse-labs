@@ -26,7 +26,11 @@ class LocalStream:
         self.initialized = False
         try:
             folder = Path(bindings._find_library()).parent
-            self.cuda = ctypes.CDLL(str(next(folder.glob('cudart64_*.dll'))))
+            pattern = 'cudart64_*.dll' if os.name == 'nt' else 'libcudart.so*'
+            runtimes = sorted(folder.glob(pattern))
+            if not runtimes:
+                raise RuntimeError('The ovstream CUDA runtime is missing. Repair the library environment.')
+            self.cuda = ctypes.CDLL(str(runtimes[0]))
             self.cuda.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
             self.cuda.cudaMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             self.cuda.cudaFree.argtypes = [ctypes.c_void_p]

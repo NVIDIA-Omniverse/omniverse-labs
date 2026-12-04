@@ -19,7 +19,10 @@ permissions:
 
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     defaults:
       run:
@@ -48,3 +51,13 @@ jobs:
 
       - name: Test prepared exhibit installation and recovery
         run: python tools/check_simready_setup.py
+
+      - name: Test worker ownership and bootstrap verification
+        run: python tools/check_platform.py
+
+      - name: Test frame pacing
+        run: python tools/check_pacing.py
+
+      - name: Check Linux launcher syntax
+        if: runner.os == 'Linux'
+        run: bash -n scripts/launch_ov_library_lab.sh
