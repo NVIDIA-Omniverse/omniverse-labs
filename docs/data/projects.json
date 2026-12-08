@@ -3,7 +3,7 @@
     "title": "Omniverse Labs",
     "tagline": "Early Omniverse experiments you can run, fork, and learn from.",
     "description": "A Sketchpad built by NVIDIA Omniverse Teams \u2014 early samples, prototypes, and write-ups for developers exploring Omniverse.",
-    "dataVersion": "20261204"
+    "dataVersion": "20261208"
   },
   "projects": [
     {
@@ -130,10 +130,10 @@
         "#5ce1e6"
       ],
       "featured": false,
-      "source": "projects/ovstorage/onedrive-example",
+      "source": "projects/usd-content-workspace/onedrive-example",
       "links": {
         "page": "projects/onedrive-example/",
-        "repo": "https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/ovstorage/onedrive-example"
+        "repo": "https://github.com/nvidia-omniverse/omniverse-labs/tree/main/projects/usd-content-workspace/onedrive-example"
       }
     },
     {

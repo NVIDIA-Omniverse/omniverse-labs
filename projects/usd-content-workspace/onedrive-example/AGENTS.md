@@ -1,4 +1,4 @@
-# AGENTS.md — OneDrive Storage Service (ovstorage/onedrive-example)
+# AGENTS.md — OneDrive Storage Service (usd-content-workspace/onedrive-example)
 
 Onboarding guide for coding agents starting work in this project. Read this
 first, then load the skills and README sections referenced below before acting.
