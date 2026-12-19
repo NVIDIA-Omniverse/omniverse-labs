@@ -4,6 +4,7 @@
 #include "nanousd/usda_parser.h"
 #include "nanousd/resource.h"
 #include "unicode_identifier.h"
+#include "time_sample_key.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1539,7 +1540,7 @@ private:
             auto ts = ParseTimeSamplesMap(typeName);
             Dictionary tsDict;
             for (auto& [time, val] : ts) {
-                tsDict[std::to_string(time)] = std::move(val);
+                tsDict[TimeSampleKey(time)] = std::move(val);
             }
             attrSpec.SetField(FieldNames::timeSamples, Value(std::move(tsDict)));
         }

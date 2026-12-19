@@ -8941,6 +8941,68 @@ def Xform "Root" {
     std::cout << "OK\n";
 }
 
+void TestWriteSampledValuesAndDictionaries() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def Xform "Root" (
+    customData = {
+        int count = 2
+        dictionary settings = {
+            string label = "Left"
+            double scale = 1.125
+        }
+    }
+)
+{
+    custom double height
+    double height.timeSamples = {
+        -2: 11.125,
+         2: 22.25,
+         2.0000001: 23,
+         2.0000002: 24,
+        10: 33.5,
+    }
+    float[] sizes.timeSamples = {
+        1: [1, 2],
+        2: [3, 4],
+    }
+    custom rel peer = </Root>
+}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    const auto* root = read.layer.GetSpec(Path::Parse("/Root"));
+    assert(root);
+    const auto* data = root->GetField(Token("customData"));
+    assert(data && data->Get<Dictionary>());
+    const auto& dict = *data->Get<Dictionary>();
+    assert(dict.count("settings") && dict.count("count"));
+    const auto* inner = dict.at("settings").Get<Dictionary>();
+    assert(inner && inner->at("scale").Get<Double>());
+    assert(*inner->at("scale").Get<Double>() == 1.125);
+    assert(*inner->at("label").Get<String>() == "Left");
+
+    auto stage = Stage::CreateFromComposedLayer(std::move(read.layer));
+    auto prim = stage.GetPrimAtPath(Path::Parse("/Root"));
+    auto height = prim.GetAttribute("height");
+    assert(height.GetTimeSampleTimes() == std::vector<double>({-2, 2, 2.0000001, 2.0000002, 10}));
+    auto h = height.Get(UsdTimeCode(10));
+    assert(h.found && h.value.Get<Double>() && *h.value.Get<Double>() == 33.5);
+    auto sizes = prim.GetAttribute("sizes").Get(UsdTimeCode(2));
+    auto* values = sizes.value.Get<std::vector<Float>>();
+    assert(values && *values == std::vector<Float>({3, 4}));
+    // Locate two adjacent time codes in the double vector and corrupt
+    // its count. A reader must reject it before trying to allocate.
+    const double times[] = {2.0000001, 2.0000002};
+    auto begin = reinterpret_cast<const uint8_t*>(times);
+    auto it = std::search(bytes.begin(), bytes.end(), begin, begin + sizeof(times));
+    assert(it != bytes.end() && it - bytes.begin() >= 24);
+    std::fill(it - 24, it - 16, uint8_t(0xff));
+    assert(!ParseUsdc(bytes.data(), bytes.size()).success);
+    std::cout << "  USDC time samples and nested dictionaries: OK\n";
+}
+
 void TestWriteTimeSamples() {
     std::cout << "  Write time samples: ";
     auto result = ParseUsda(R"(#usda 1.0
@@ -11460,6 +11522,7 @@ int main() {
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();
+    TestWriteSampledValuesAndDictionaries();
     TestWriteClearAndBlock();
     TestWriteCreateAttribute();
 

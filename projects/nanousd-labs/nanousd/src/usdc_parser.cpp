@@ -10,6 +10,7 @@
 #include "lz4_decode.h"
 #include "mmap_handle.h"
 #include "path_pool.h"
+#include "time_sample_key.h"
 
 #include <algorithm>
 #include <cassert>
@@ -81,7 +82,8 @@ public:
     size_t Pos() const { return pos_; }
     size_t Size() const { return size_; }
     void Seek(size_t pos) { pos_ = pos; }
-    bool CanRead(size_t n) const { return pos_ + n <= size_; }
+    size_t Remaining() const { return pos_ < size_ ? size_ - pos_ : 0; }
+    bool CanRead(size_t n) const { return pos_ <= size_ && n <= size_ - pos_; }
     const uint8_t* Data() const { return data_; }
 
     // Read raw bytes
@@ -110,7 +112,7 @@ public:
     template <typename T>
     T ReadAt(size_t offset) {
         T val{};
-        if (offset + sizeof(T) <= size_) {
+        if (offset <= size_ && sizeof(T) <= size_ - offset) {
             std::memcpy(&val, data_ + offset, sizeof(T));
         }
         return val;
@@ -1161,7 +1163,18 @@ private:
         return Path();
     }
 
+    // A representation may refer to another representation. Bound the
+    // recursion even if a damaged file contains an offset cycle.
+    unsigned valueDepth_ = 0;
+
     Value DecodeValue(const ValueRep& rep) {
+        if (valueDepth_ >= 128)
+            throw std::runtime_error("USDC value nesting too deep");
+        struct Guard {
+            unsigned& depth;
+            ~Guard() { --depth; }
+        } guard{valueDepth_};
+        ++valueDepth_;
         CrateTypeId type = rep.GetType();
         bool isArray = rep.IsArray();
         bool isInlined = rep.IsInlined();
@@ -1635,74 +1648,59 @@ private:
         return Value(m);
     }
 
+    // Crate offsets are measured from the start of the offset field.
+    // Both dictionaries and samples jump forward to an eight-byte word.
+    void SeekToValue() {
+        const size_t start = reader_.Pos();
+        const size_t remaining = reader_.Remaining();
+        const int64_t jump = reader_.ReadI64();
+        if (remaining < 16 || jump < 8 || static_cast<uint64_t>(jump) > remaining - 8)
+            throw std::runtime_error("Invalid USDC value offset");
+        reader_.Seek(start + static_cast<size_t>(jump));
+    }
+
     Dictionary ReadDictionary() {
         Dictionary dict;
-        uint64_t numElements = reader_.ReadU64();
-        for (uint64_t i = 0; i < numElements; ++i) {
-            uint32_t keyIdx = reader_.ReadU32();
-            int64_t valueOffset = reader_.ReadI64();
-            std::string key = GetToken(keyIdx);
-
-            // Value is at current position + valueOffset
-            size_t valuePos = reader_.Pos() - 8 + static_cast<size_t>(valueOffset);
-            size_t saved = reader_.Pos();
-            reader_.Seek(valuePos);
+        uint64_t count;
+        if (!reader_.Read(&count) || count > reader_.Remaining() / 20)
+            throw std::runtime_error("USDC dictionary truncated");
+        const auto& strings = stateRef_ ? stateRef_->stringIndices : stringIndices_;
+        // Earlier NanoUSD files wrote token indices in a separate key
+        // table. Only use that layout when the first index cannot be a string.
+        const bool legacy = count && reader_.ReadAt<uint32_t>(reader_.Pos()) >= strings.size();
+        for (uint64_t i = 0; i < count; ++i) {
+            uint32_t key;
+            if (!reader_.Read(&key) || (!legacy && key >= strings.size()))
+                throw std::runtime_error("Invalid USDC dictionary key");
+            size_t nextKey = reader_.Pos() + 8;
+            SeekToValue();
             ValueRep rep;
             reader_.Read(&rep.data);
-            Value val = DecodeValue(rep);
-            reader_.Seek(saved);
-
-            dict[key] = std::move(val);
+            if (legacy) reader_.Seek(nextKey);
+            dict[legacy ? GetToken(key) : GetString(key)] = DecodeValue(rep);
         }
         return dict;
     }
 
     Value ReadTimeSamples() {
-        // Offset to timecodes
-        int64_t timecodesOffset = reader_.ReadI64();
-        size_t timecodesPos = reader_.Pos() - 8 + static_cast<size_t>(timecodesOffset);
-
-        size_t savedPos = reader_.Pos();
-
-        // Read timecodes (DoubleVector)
-        reader_.Seek(timecodesPos);
+        SeekToValue();
         ValueRep timecodesRep;
         reader_.Read(&timecodesRep.data);
-        Value timecodesVal = DecodeValue(timecodesRep);
+        Value timecodes = DecodeValue(timecodesRep);
+        const auto* times = timecodes.Get<std::vector<double>>();
 
-        // After the timecodes ValueRep, read the offset to values
-        int64_t valuesOffset = reader_.ReadI64();
-        size_t valuesPos = reader_.Pos() - 8 + static_cast<size_t>(valuesOffset);
+        SeekToValue();
+        const uint64_t count = reader_.ReadU64();
+        if (!times || count != times->size() || count > reader_.Remaining() / 8)
+            throw std::runtime_error("Invalid USDC time sample count");
 
-        // Get the timecodes
-        std::vector<double> times;
-        if (auto* dv = timecodesVal.Get<std::vector<double>>()) {
-            times = *dv;
+        Dictionary samples;
+        for (double time : *times) {
+            ValueRep rep;
+            reader_.Read(&rep.data);
+            samples[TimeSampleKey(time)] = DecodeValue(rep);
         }
-
-        // Read values
-        reader_.Seek(valuesPos);
-        uint64_t numValues = reader_.ReadU64();
-
-        Dictionary tsDict;
-        for (uint64_t i = 0; i < numValues && i < times.size(); ++i) {
-            ValueRep valRep;
-            reader_.Read(&valRep.data);
-            Value val = DecodeValue(valRep);
-
-            // Format time key
-            double t = times[i];
-            std::string key;
-            if (t == static_cast<int64_t>(t)) {
-                key = std::to_string(static_cast<int64_t>(t));
-            } else {
-                key = std::to_string(t);
-            }
-            tsDict[key] = std::move(val);
-        }
-
-        reader_.Seek(savedPos);
-        return Value(std::move(tsDict));
+        return Value(std::move(samples));
     }
 
     // --- ListOp readers ---
@@ -1931,7 +1929,9 @@ private:
     }
 
     Value ReadDoubleVector() {
-        uint64_t count = reader_.ReadU64();
+        uint64_t count;
+        if (!reader_.Read(&count) || count > reader_.Remaining() / sizeof(double))
+            throw std::runtime_error("USDC double vector truncated");
         std::vector<double> values(static_cast<size_t>(count));
         for (size_t i = 0; i < values.size(); ++i) {
             values[i] = reader_.ReadF64();
@@ -2486,7 +2486,13 @@ Value DecodeFieldByIdx(const UsdcReaderState* state, uint32_t fieldIdx) {
         return Value::MakeLazy(tid, true, std::move(thunk));
     }
     UsdcReader tempReader(state);
-    return tempReader.DecodeFieldValue(valRep);
+    try {
+        return tempReader.DecodeFieldValue(valRep);
+    } catch (const std::runtime_error&) {
+        // Lazy fields are decoded after Parse has returned. Treat a
+        // damaged field as unavailable instead of throwing through C.
+        return Value();
+    }
 }
 
 } // anonymous

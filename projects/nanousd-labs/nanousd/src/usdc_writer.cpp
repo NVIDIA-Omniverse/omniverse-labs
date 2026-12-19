@@ -500,7 +500,7 @@ private:
     FieldSetTable fieldSets_;
     std::vector<SpecEntry> specs_;
 
-    // Separately buffered value data (for offset-encoded values)
+    // Write values directly into the file so nested offsets are absolute too.
     BinaryWriter valueData_;
 
     // Crate version selected during collection. The spec minimum writable
@@ -974,6 +974,8 @@ private:
             }
             case TypeId::Dictionary: {
                 auto* v = val.Get<Dictionary>();
+                if (v && fieldName == "timeSamples")
+                    return EncodeTimeSamples(*v);
                 if (!v || v->empty()) {
                     // Empty dictionary: inlined (spec 16.3.9.1)
                     return MakeInlinedRep(CrateTypeId::Dictionary, 0);
@@ -1146,33 +1148,45 @@ private:
         return MakeOffsetRep(CrateTypeId::Splines, offset);
     }
 
-    // Write a dictionary into valueData_ at current position (spec 16.3.10.19)
+    // Each dictionary entry stores a string index and a relative jump
+    // over any out-of-line data to the value representation. The next
+    // key follows that representation.
     void WriteDictionaryAt(const Dictionary& dict) {
-        struct PendingValue {
-            size_t offsetFieldPos;
-            const Value* value;
-        };
-        std::vector<PendingValue> pending;
-        pending.reserve(dict.size());
+        valueData_.WriteU64(dict.size());
+        for (const auto& [key, value] : dict) {
+            valueData_.WriteU32(strings_.AddOrGet(key, tokens_));
+            size_t jump = valueData_.Pos();
+            valueData_.WriteU64(0);
+            uint64_t rep = EncodeValueRep("", value);
+            valueData_.PatchU64(jump, valueData_.Pos() - jump);
+            valueData_.WriteU64(rep);
+        }
+    }
 
-        valueData_.WriteU64(static_cast<uint64_t>(dict.size()));
-        for (const auto& [key, val] : dict) {
-            uint32_t tokIdx = tokens_.AddOrGet(key);
-            valueData_.WriteU32(tokIdx);
-            size_t offsetFieldPos = valueData_.Pos();
-            valueData_.WriteI64(0);
-            pending.push_back({offsetFieldPos, &val});
+    uint64_t EncodeTimeSamples(const Dictionary& samples) {
+        // Keys are strings in a layer. The crate pairs a sorted vector of
+        // numeric sample times with a vector of value representations.
+        std::map<double, uint64_t> values;
+        for (const auto& [key, value] : samples) {
+            const double time = std::stod(key);
+            if (!std::isfinite(time)) throw std::runtime_error("Invalid sample time");
+            values[time] = EncodeValueRep("", value);
         }
 
-        for (const auto& item : pending) {
-            uint64_t valRep = EncodeValueRep("", *item.value);
-            size_t valueRepPos = valueData_.Pos();
-            valueData_.WriteU64(valRep);
-            int64_t patchedOffset = static_cast<int64_t>(valueRepPos) -
-                                     static_cast<int64_t>(item.offsetFieldPos);
-            std::memcpy(valueData_.data.data() + item.offsetFieldPos,
-                        &patchedOffset, 8);
-        }
+        valueData_.Align8();
+        size_t times = valueData_.Pos();
+        valueData_.WriteU64(values.size());
+        for (const auto& entry : values) valueData_.WriteF64(entry.first);
+
+        // Both payloads are already in the file. Each relative jump
+        // advances past itself to the corresponding representation.
+        size_t offset = valueData_.Pos();
+        valueData_.WriteU64(sizeof(uint64_t));
+        valueData_.WriteU64(MakeOffsetRep(CrateTypeId::DoubleVector, times));
+        valueData_.WriteU64(sizeof(uint64_t));
+        valueData_.WriteU64(values.size());
+        for (const auto& entry : values) valueData_.WriteU64(entry.second);
+        return MakeOffsetRep(CrateTypeId::TimeSamples, offset);
     }
 
     // Encode dimensioned scalar types (vec/quat/matrix) at offset
@@ -1709,64 +1723,14 @@ private:
     // Section writers
     // ---------------------------------------------------------------
 
-    // The value data (written during collection) needs to be placed in the
-    // output stream before the sections that reference it.  But since we
-    // write sections sequentially and the value offsets are absolute file
-    // offsets, we need to know the final layout.
-    //
-    // Strategy: we write value data into a separate BinaryWriter (valueData_)
-    // and then include it as the first section in the output, before TOKENS.
-    // The offsets in ValueReps are relative to the start of the file (position 0),
-    // so we need to know the base offset of the value data block.
-    //
-    // Simpler approach (used here): write the sections in order, and at the time
-    // of writing the sections we also inline the value data for each section.
-    // The valueData_ buffer is separate and its contents are appended to the
-    // output right before TOKENS, with a fixed base address.
-    //
-    // Actually the simplest correct approach: collect all values first (done above),
-    // but the offset-valued ValueReps point into the valueData_ buffer as if it
-    // starts at offset 0.  We need to add the base address of where we actually
-    // write valueData_ to each offset ValueRep.
-    //
-    // We handle this by:
-    //   1. Writing the header + bootstrap into the main `out` buffer.
-    //   2. Appending all value data (valueData_.data) right after the bootstrap.
-    //   3. Recording the base offset of valueData_ in the main stream.
-    //   4. Fixing up all ValueReps that have non-inlined, non-array-empty offsets.
-
-    // Base offset of value data in the final file (set during section writing)
-    size_t valueDataBase_ = 0;
-
-    // Re-encode field value reps with corrected offsets
-    void FixupValueRepOffsets() {
-        for (auto& fe : fields_.fields) {
-            uint64_t rep = fe.valueRep;
-            uint8_t flags = static_cast<uint8_t>((rep >> 56) & 0xFF);
-            bool isInlined = (flags & kFlagInlined) != 0;
-            bool isArray   = (flags & kFlagArray) != 0;
-
-            if (isInlined) continue;
-
-            uint64_t payload = rep & 0x0000FFFFFFFFFFFF;
-            if (isArray && payload == 0) continue;  // empty array
-
-            // Adjust offset by valueDataBase_
-            payload += static_cast<uint64_t>(valueDataBase_);
-            fe.valueRep = (rep & ~0x0000FFFFFFFFFFFFULL) | payload;
-        }
-    }
-
     std::vector<uint8_t> Write_Internal(const Layer& layer) {
-        // --- Collect all data ---
-        CollectLayer(layer);
-
-        BinaryWriter out;
+        auto& out = valueData_;
 
         // Header (spec 16.3.8.1)
         out.WriteBytes("PXR-USDC", 8);
         out.WriteU8(0);  // major
-        out.WriteU8(requiredMinor_);  // minor
+        const size_t minorPos = out.Pos();
+        out.WriteU8(0);  // collection determines the required minor version
         out.WriteU8(0);  // patch
         out.WriteU8(0); out.WriteU8(0); out.WriteU8(0); out.WriteU8(0); out.WriteU8(0);
 
@@ -1777,18 +1741,8 @@ private:
 
         // Value data block immediately after bootstrap
         out.Align8();
-        valueDataBase_ = out.Pos();
-
-        // Fix up all value rep offsets now that we know valueDataBase_
-        FixupValueRepOffsets();
-
-        // Also fix up dictionary offset references in valueData_ buffer
-        // (dictionary value pointers are already absolute within valueData_,
-        //  so we need to add valueDataBase_ to each dictionary value offset.)
-        FixupDictionaryOffsets();
-
-        // Append value data to output
-        out.WriteBytes(valueData_.data.data(), valueData_.data.size());
+        CollectLayer(layer);
+        out.data[minorPos] = requiredMinor_;
 
         // Sections
         struct SectionInfo { std::string name; uint64_t start, size; };
@@ -1855,37 +1809,6 @@ private:
         }
 
         return std::move(out.data);
-    }
-
-    // Fix up dictionary value offsets in valueData_ by adding valueDataBase_.
-    // This is complex to do generically, so instead we use a different strategy:
-    // dictionary values point to ValueReps, and those ValueReps are also in valueData_.
-    // Since all offsets are absolute file offsets, we scan valueData_ for any
-    // dictionary-type entries and fix their offsets.
-    //
-    // Simpler approach: instead of trying to patch dictionaries in-place,
-    // we re-encode them.  But that creates a chicken-and-egg problem.
-    //
-    // Cleanest solution: record the positions of all "offset fields" in valueData_
-    // during encoding and patch them in a second pass.
-    //
-    // For this implementation, we track dict offset patch positions separately.
-    struct OffsetPatch {
-        size_t pos;   // position in valueData_ of the int64 offset field
-    };
-    std::vector<OffsetPatch> dictOffsetPatches_;
-
-    void FixupDictionaryOffsets() {
-        // Each dictOffsetPatch_ records a position in valueData_ where an int64
-        // signed offset needs to be adjusted.
-        // The offset at patch.pos currently encodes (targetPos - (patch.pos + 8))
-        // where targetPos is in valueData_-space.
-        // After adding valueDataBase_, the offset becomes:
-        // (targetPos + valueDataBase_) - (patch.pos + 8 + valueDataBase_)
-        // = targetPos - (patch.pos + 8)
-        // ... which is unchanged!  The relative offsets don't need fixing.
-        // Dictionary offsets are relative, so they are already correct.
-        (void)dictOffsetPatches_;
     }
 
     // Tokens section (spec 16.3.8.4.1)

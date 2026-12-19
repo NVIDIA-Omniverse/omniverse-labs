@@ -7,6 +7,7 @@
 #include "nanousd/spline.h"
 #include "nanousd/usd_parser.h"
 #include "path_pool.h"   // for GetCachedPathElements (internal, no-copy element access)
+#include "time_sample_key.h"
 
 #include <algorithm>
 #include <chrono>
@@ -477,13 +478,7 @@ bool UsdAttribute::SetTimeSample(double time, Value val) {
     if (!spec) return false;
     ApplyRoleFromTypeName(val, GetTypeName());
 
-    std::string timeKey;
-    if (time == static_cast<int64_t>(time)) {
-        timeKey = std::to_string(static_cast<int64_t>(time));
-    } else {
-        timeKey = std::to_string(time);
-    }
-
+    const auto timeKey = TimeSampleKey(time);
     auto* existingField = spec->GetField(FieldNames::timeSamples);
     if (existingField) {
         auto* constDict = existingField->Get<Dictionary>();
@@ -3829,12 +3824,6 @@ static double ForwardRetimedTime(double time, const Retiming& retiming) {
     return time * retiming.scale + retiming.offset;
 }
 
-static std::string FlattenTimeKey(double time) {
-    std::ostringstream oss;
-    oss << time;
-    return oss.str();
-}
-
 static std::vector<double> SortUniqueSampleTimes(std::vector<double> times) {
     std::sort(times.begin(), times.end());
     times.erase(std::unique(times.begin(), times.end()), times.end());
@@ -4252,7 +4241,7 @@ Layer FlattenStage(const Stage& stage) {
                     for (double t : sampleTimes) {
                         auto resolved = attr.Get(UsdTimeCode(t));
                         if (!resolved.found || resolved.value.IsBlock()) continue;
-                        sampled[FlattenTimeKey(t)] = std::move(resolved.value);
+                        sampled[TimeSampleKey(t)] = std::move(resolved.value);
                     }
                     if (!sampled.empty()) {
                         flatAttrSpec.SetField(FieldNames::timeSamples,
