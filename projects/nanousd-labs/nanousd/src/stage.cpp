@@ -2183,7 +2183,8 @@ UsdPrim UsdPrim::GetChild(const Token& name) const {
                               FieldNames::active);
         if (!IsActiveValueEnabled(activeVal)) return {};
 
-        return UsdPrim(childPath, name, strongestSpec, graph_, childIdx, layerIndex_, stage_);
+        return UsdPrim(childPath, name, strongestSpec, graph_, childIdx,
+                       IsInstance() ? kNoLayer : layerIndex_, stage_);
     }
 
     const auto* childSpec = GetLayer().GetPrimSpec(childPath);
@@ -2688,7 +2689,7 @@ Token UsdPrim::GetVariantSelection(const Token& setName) const {
 bool UsdPrim::SetVariantSelection(const Token& setName,
                                    const Token& variantName,
                                    size_t layerIndex) {
-    if (!graph_) return false;
+    if (!graph_ || layerIndex_ == kNoLayer) return false;
     if (layerIndex >= graph_->GetNumLayers()) return false;
 
     Layer& layer = graph_->GetMutableLayer(layerIndex);
@@ -2805,7 +2806,7 @@ Stage Stage::CreateInMemory() {
 }
 
 UsdPrim Stage::DefinePrim(const Path& path, const Token& typeName) {
-    if (!valid_ || path.IsEmpty()) return {};
+    if (!CanAuthorPrim(path)) return {};
 
     Layer& rootLayer = graph_.GetRootLayer();
     const auto& elems = GetCachedPathElements(path);
@@ -2869,7 +2870,7 @@ UsdPrim Stage::DefinePrim(const Path& path, const Token& typeName) {
     const Spec* spec = rootLayer.GetPrimSpec(path);
     if (!idx || !spec) return {};
     if (!PopulationMaskIncludes(path)) return {};
-    return UsdPrim(path, path.GetName(), spec, &graph_, idx, size_t(0));
+    return UsdPrim(path, path.GetName(), spec, &graph_, idx, size_t(0), this);
 }
 
 bool Stage::Recompose() {
@@ -3292,6 +3293,23 @@ static Path RootPrimPath(const Path& path) {
 
 bool Stage::IsInPrototypeNamespace(const Path& path) const {
     return !prototypeRoots_.empty() && prototypeRoots_.count(RootPrimPath(path)) != 0;
+}
+
+bool Stage::CanAuthorPrim(const Path& path) const {
+    if (!valid_ || path.IsEmpty() || path.IsAbsoluteRoot() || path.HasProperty())
+        return false;
+    // DefinePrim adds no composition arcs. Use the existing instance index
+    // here so that a series of definitions can still defer population.
+    if (prototypeRoots_.empty()) return true;
+    if (IsInPrototypeNamespace(path)) return false;
+    for (Path p = path.GetParentPath(); !p.IsEmpty() && !p.IsAbsoluteRoot();
+         p = p.GetParentPath()) {
+        if (instanceToPrototype_.count(p)) return false;
+        Path representative = graph_.GetInstanceRepresentative(p);
+        if (!representative.IsEmpty() && instanceToPrototype_.count(representative))
+            return false;
+    }
+    return true;
 }
 
 bool Stage::PopulationMaskIncludes(const Path& path) const {
@@ -3770,7 +3788,8 @@ UsdPrim Stage::GetPrimAtPath(const Path& path) const {
         return {};
 
     return UsdPrim(path, path.GetName(), strongestSpec,
-                   &self->graph_, idx, size_t(0), this);
+                   &self->graph_, idx, CanAuthorPrim(path) ? 0 : UsdPrim::kNoLayer,
+                   this);
 }
 
 bool Stage::HasPrimAtPath(const Path& path) const {
@@ -3805,8 +3824,7 @@ std::vector<UsdPrim> Stage::Traverse() const {
         }
         if (strongestSpec) {
             result.emplace_back(path, path.GetName(), strongestSpec,
-                               &self->graph_, idx, record.strongestLayerIndex,
-                               this);
+                               &self->graph_, idx, size_t(0), this);
         }
     }
     return result;

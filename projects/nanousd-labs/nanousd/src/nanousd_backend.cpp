@@ -147,7 +147,13 @@ struct NanousdPrim_s {
         return stage->stage->GetGraph().GetMutableLayer(layerIndex);
     }
 
+    Spec* GetLocalPrimSpec(const Path& primPath) {
+        if (!stage->stage->CanAuthorPrim(primPath)) return nullptr;
+        return GetMutableLayer().GetMutablePrimSpec(primPath);
+    }
+
     Spec* GetEditSpec(const Path& path) {
+        if (!stage->stage->CanAuthorPrim(path)) return nullptr;
         return layerIndex == 0 ? stage->stage->GetGraph().EnsureRootPrim(path)
                                : GetMutableLayer().GetSpec(path);
     }
@@ -2829,7 +2835,7 @@ static int be_remove_listop_item(NanousdPrim prim, const char* field,
     if (listOpKind < 0 || listOpKind > 3 || index < 0) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetLocalPrimSpec(path);
     if (!spec) return 0;
 
     Token fieldTok(field);
@@ -2901,7 +2907,7 @@ static int be_remove_api(NanousdPrim prim, const char* schemaName) {
     if (!prim || !prim->stage || !schemaName || !schemaName[0]) return 0;
     if (!prim->stage->IsValid()) return 0;
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetLocalPrimSpec(path);
     if (!spec) return 0;
 
     auto* val = spec->GetField(FieldNames::apiSchemas);
@@ -2936,7 +2942,7 @@ static int be_remove_api(NanousdPrim prim, const char* schemaName) {
 static int be_remove_prim(NanousdPrim prim) {
     if (!prim || !prim->stage || !prim->stage->IsValid()) return 0;
     Path path = prim->prim.GetPath();
-    if (path.IsAbsoluteRoot()) return 0;  // refuse to remove pseudo-root
+    if (!prim->stage->stage->CanAuthorPrim(path)) return 0;
 
     auto& layer = prim->GetMutableLayer();
 
@@ -2978,7 +2984,7 @@ static int be_create_variantset(NanousdPrim prim, const char* setName) {
     if (!prim->stage->IsValid()) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetLocalPrimSpec(path);
     if (!spec) return 0;
 
     // variantSetNames is authored as ListOp<std::string>::CreateExplicit per

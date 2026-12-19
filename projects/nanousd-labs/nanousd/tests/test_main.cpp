@@ -10384,6 +10384,16 @@ void TestInstanceChildren() {
     assert(childNames.count("Child1"));
     assert(childNames.count("Child2"));
 
+    for (auto& child : children) {
+        assert(!child.GetAttribute("value").Set(Value(Int(0))));
+        assert(!child.CreateRelationship("drive").IsValid());
+        assert(!child.ApplyAPI("PhysicsRigidBodyAPI"));
+        assert(!child.SetVariantSelection("part", "red"));
+    }
+    assert(!stage.DefinePrim(Path::Parse("/InstanceA/NewChild")).IsValid());
+    assert(!stage.DefinePrim(instA.GetPrototype().GetPath().AppendChild("NewChild")).IsValid());
+    assert(instA.GetAttribute("radius").Set(Value(Float(4.0f))));
+
     std::cout << "  Instance GetChildren returns prototype children: OK\n";
 }
 

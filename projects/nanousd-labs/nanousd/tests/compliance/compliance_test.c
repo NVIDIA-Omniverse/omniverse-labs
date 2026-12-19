@@ -6280,6 +6280,15 @@ static void test_shared_geometry(int roundtrip) {
             NanousdPrim body = nanousd_priminprototype(bolt);
             ASSERT(body && nanousd_isinprototype(body));
             ASSERT(nanousd_attribarraylen(body, "points") == 2);
+            if (roundtrip) {
+                NanousdPrim shared[] = {bolt, body};
+                for (int k = 0; k < 2; ++k) {
+                    ASSERT(!nanousd_set_attribd(shared[k], "size", 6.0));
+                    ASSERT(!nanousd_create_rel(shared[k], "drive"));
+                    ASSERT(!nanousd_set_prim_metadatas(shared[k], "documentation", "edit"));
+                    ASSERT(nanousd_attribd(shared[k], "size", &ok) == 5.0 && ok);
+                }
+            }
             nanousd_freeprim(body);
             snprintf(path, sizeof(path), "%s/Assembly", paths[j]);
             ASSERT(nanousd_nreltargets(bolt, "owner") == 1);

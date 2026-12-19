@@ -491,6 +491,9 @@ public:
 
     bool IsInstance(const Path& path) const;
     bool IsPrototypeRoot(const Path& path) const;
+    // Instance roots can carry local opinions. Their descendants and
+    // the contents of the shared prototype are read-only.
+    bool CanAuthorPrim(const Path& path) const;
     Path GetPrototypePath(const Path& instancePath) const;
     const std::vector<Path>& GetPrototypePaths() const;
     const std::vector<Path>& GetInstancePaths(const Path& prototypePath) const;
