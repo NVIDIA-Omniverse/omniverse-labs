@@ -760,6 +760,8 @@ static void WriteMetadataBlock(std::ostringstream& out, const Spec& spec,
                 }
                 out << indent << "    ]\n";
             }
+        } else if (name == "symmetryFunction" && val->Get<Token>()) {
+            out << indent << "    symmetryFunction = " << val->Get<Token>()->GetString() << "\n";
         } else {
             // Generic scalar/string metadata
             out << indent << "    " << name << " = " << FormatValue(*val) << "\n";

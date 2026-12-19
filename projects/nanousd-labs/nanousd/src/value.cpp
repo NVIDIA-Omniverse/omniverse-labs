@@ -126,6 +126,26 @@ FieldRegistry::FieldRegistry() {
     Register({colorSpace,        TypeId::Token,   false, {S::Attribute}});
     Register({targetPaths,       TypeId::Unknown, false, {S::Relationship},/*isListOp=*/true});
 
+    // Layer and prim metadata accepted by the interchange writers.
+    for (const char* key : {"upAxis", "colorManagementSystem"})
+        Register({Token(key), TypeId::Token, false, {S::Layer}});
+    Register({Token("colorConfiguration"), TypeId::Asset, false, {S::Layer}});
+    for (const char* key : {"owner", "sessionOwner", "renderSettingsPrimPath"})
+        Register({Token(key), TypeId::String, false, {S::Layer}});
+    for (const char* key : {"startFrame", "endFrame", "metersPerUnit", "kilogramsPerUnit"})
+        Register({Token(key), TypeId::Double, false, {S::Layer}});
+    Register({Token("framePrecision"), TypeId::Int, false, {S::Layer}});
+    Register({Token("hasOwnedSubLayers"), TypeId::Bool, false, {S::Layer}});
+    Register({Token("expressionVariables"), TypeId::Dictionary, false, {S::Layer}});
+    for (const char* key : {"prefix", "suffix", "symmetricPeer"})
+        Register({Token(key), TypeId::String, false, PrimLike});
+    Register({Token("symmetryFunction"), TypeId::Token, false, PrimLike});
+    for (const char* key : {"prefixSubstitutions", "suffixSubstitutions", "sdrMetadata",
+                            "symmetryArguments", "uiHints"})
+        Register({Token(key), TypeId::Dictionary, false, PrimLike});
+    for (const char* key : {"payloadAssetDependencies", "inactiveIds", "permission"})
+        Register({Token(key), TypeId::Unknown, false, PrimLike});
+
     // --- Timing fields (Layer) ---
     Register({timeCodesPerSecond,TypeId::Double,  false, {S::Layer}});
     Register({framesPerSecond,   TypeId::Double,  false, {S::Layer}});

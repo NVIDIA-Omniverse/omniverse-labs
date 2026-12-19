@@ -4650,6 +4650,12 @@ static void test_write_stage_metadata(void) {
     /* Set string metadata */
     ASSERT(nanousd_set_stage_metadatas(stage, "upAxis", "Z") == 1);
 
+    /* Reject a bad type, scope or spelling before replacing the old value. */
+    ASSERT(!nanousd_set_stage_metadatas(stage, "metersPerUnit", "meters"));
+    ASSERT(!nanousd_set_stage_metadatad(stage, "upAxis", 2.0));
+    ASSERT(!nanousd_set_stage_metadatas(stage, "customLayerData", "scalar"));
+    ASSERT(!nanousd_set_stage_metadatas(stage, "bad key", "x"));
+
     /* Read back */
     int ok = 0;
     double mpu = nanousd_metadatad(stage, "metersPerUnit", &ok);
@@ -5834,6 +5840,9 @@ static void test_prim_metadata(void) {
 
     /* Set kind (token-typed) */
     ASSERT(nanousd_set_prim_metadata_token(prim, "kind", "assembly") == 1);
+    ASSERT(!nanousd_set_prim_metadatad(prim, "kind", 2.0));
+    ASSERT(!nanousd_set_prim_metadatas(prim, "customData", "scalar"));
+    ASSERT(!nanousd_set_prim_metadatad(prim, "metersPerUnit", 1.0));
     int ok = 0;
     const char* kind = nanousd_prim_metadatas(prim, "kind", &ok);
     ASSERT(ok == 1);

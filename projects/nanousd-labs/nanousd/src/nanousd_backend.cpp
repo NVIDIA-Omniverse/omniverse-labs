@@ -12,6 +12,7 @@
 #include "nanousd/usda_writer.h"
 #include "nanousd/usdz_package.h"
 #include "usdz_internal.h"
+#include "unicode_identifier.h"
 
 #include <algorithm>
 #include <climits>
@@ -1407,6 +1408,7 @@ static double be_metadatad(NanousdStage stage, const char* key, int* ok) {
     auto& fields = stage->stage->GetComposedLayerSpec().GetFields();
     auto* v = fields.Get(Token(key));
     if (!v) { if (ok) *ok = 0; return 0.0; }
+    if (auto* b = v->Get<Bool>()) { if (ok) *ok = 1; return *b ? 1.0 : 0.0; }
     if (auto* d = v->Get<Double>()) { if (ok) *ok = 1; return *d; }
     if (auto* i = v->Get<Int>()) { if (ok) *ok = 1; return static_cast<double>(*i); }
     if (auto* f = v->Get<Float>()) { if (ok) *ok = 1; return static_cast<double>(*f); }
@@ -1425,25 +1427,77 @@ static const char* be_metadatas(NanousdStage stage, const char* key, int* ok) {
     return "";
 }
 
-static int be_set_stage_metadatad(NanousdStage stage, const char* key, double value) {
+static bool IsMetadataIdentifier(std::string_view key) {
+    size_t pos = 0;
+    if (!unicode::IsIdentifierStartAt(key, 0, &pos)) return false;
+    while (pos < key.size()) {
+        size_t len = 0;
+        if (!unicode::IsIdentifierContinueAt(key, pos, &len)) return false;
+        pos += len;
+    }
+    return true;
+}
+
+// Convert the three scalar C inputs to the declared field type before
+// authoring. Keep application-defined keys, but never put a scalar in a
+// dictionary or list field. The USDA writer must be able to read it back.
+static bool PrepareMetadata(SpecType scope, const Token& name, Value& value) {
+    if (!IsMetadataIdentifier(name.GetString())) return false;
+    const auto* field = FieldRegistry::Instance().Find(name);
+    if (!field) return true;
+    if (!field->specForms.count(scope)) return false;
+    if (auto* number = value.Get<Double>()) {
+        if (field->type == TypeId::Double) return true;
+        if (field->type == TypeId::Bool && (*number == 0 || *number == 1)) {
+            value = Value(*number != 0);
+            return true;
+        }
+        if (field->type == TypeId::Int && *number >= INT_MIN && *number <= INT_MAX &&
+            std::trunc(*number) == *number) {
+            value = Value(static_cast<Int>(*number));
+            return true;
+        }
+        return false;
+    }
+    const auto* token = value.Get<Token>();
+    const auto* text = token ? &token->GetString() : value.Get<String>();
+    if (!text) return false;
+    switch (field->type) {
+        case TypeId::Token:
+            if ((name == FieldNames::typeName || name.GetString() == "symmetryFunction") &&
+                !text->empty() && !IsMetadataIdentifier(*text)) return false;
+            value = Value(Token(*text));
+            return true;
+        case TypeId::String:
+            value = Value(String(*text));
+            return true;
+        case TypeId::Asset:
+            value = Value(Value::AssetTag{}, *text);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int SetStageMetadata(NanousdStage stage, const char* key, Value value) {
     if (!stage || !key || !stage->IsValid()) return 0;
-    stage->stage->GetMutableComposedLayerSpec().SetField(Token(key), Value(Double(value)));
-    stage->stage->GetMutableLayer().GetLayerSpec().SetField(Token(key), Value(Double(value)));
+    Token name(key);
+    if (!PrepareMetadata(SpecType::Layer, name, value)) return 0;
+    stage->stage->GetMutableComposedLayerSpec().SetField(name, value);
+    stage->stage->GetMutableLayer().GetLayerSpec().SetField(name, std::move(value));
     return 1;
+}
+
+static int be_set_stage_metadatad(NanousdStage stage, const char* key, double value) {
+    return SetStageMetadata(stage, key, Value(value));
 }
 
 static int be_set_stage_metadatas(NanousdStage stage, const char* key, const char* value) {
-    if (!stage || !key || !value || !stage->IsValid()) return 0;
-    stage->stage->GetMutableComposedLayerSpec().SetField(Token(key), Value(String(value)));
-    stage->stage->GetMutableLayer().GetLayerSpec().SetField(Token(key), Value(String(value)));
-    return 1;
+    return value ? SetStageMetadata(stage, key, Value(String(value))) : 0;
 }
 
 static int be_set_stage_metadata_token(NanousdStage stage, const char* key, const char* value) {
-    if (!stage || !key || !value || !stage->IsValid()) return 0;
-    stage->stage->GetMutableComposedLayerSpec().SetField(Token(key), Value(Token(value)));
-    stage->stage->GetMutableLayer().GetLayerSpec().SetField(Token(key), Value(Token(value)));
-    return 1;
+    return value ? SetStageMetadata(stage, key, Value(Token(value))) : 0;
 }
 
 // --- Schema queries ---
@@ -3164,6 +3218,7 @@ static double be_prim_metadatad(NanousdPrim prim, const char* key, int* ok) {
     if (!prim || !key) { if (ok) *ok = 0; return 0.0; }
     auto val = prim->prim.GetPrimMetadata(Token(key));
     if (!val) { if (ok) *ok = 0; return 0.0; }
+    if (auto* b = val->Get<Bool>()) { if (ok) *ok = 1; return *b ? 1.0 : 0.0; }
     if (auto* d = val->Get<Double>()) { if (ok) *ok = 1; return *d; }
     if (auto* i = val->Get<Int>()) { if (ok) *ok = 1; return static_cast<double>(*i); }
     if (auto* f = val->Get<Float>()) { if (ok) *ok = 1; return static_cast<double>(*f); }
@@ -3171,31 +3226,29 @@ static double be_prim_metadatad(NanousdPrim prim, const char* key, int* ok) {
     return 0.0;
 }
 
-static int be_set_prim_metadatas(NanousdPrim prim, const char* key, const char* value) {
-    if (!prim || !key || !value || !prim->stage) return 0;
+static int SetPrimMetadata(NanousdPrim prim, const char* key, Value value) {
+    if (!prim || !key || !prim->stage) return 0;
+    Token name(key);
+    if (!PrepareMetadata(SpecType::Prim, name, value)) return 0;
+    if (name == FieldNames::active) return be_set_active(prim, *value.Get<Bool>());
+    if (name == FieldNames::instanceable) return be_set_instanceable(prim, *value.Get<Bool>());
     auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
-    spec->SetField(Token(key), Value(String(value)));
+    spec->SetField(name, std::move(value));
     prim->InvalidateCache();
     return 1;
+}
+
+static int be_set_prim_metadatas(NanousdPrim prim, const char* key, const char* value) {
+    return value ? SetPrimMetadata(prim, key, Value(String(value))) : 0;
 }
 
 static int be_set_prim_metadatad(NanousdPrim prim, const char* key, double value) {
-    if (!prim || !key || !prim->stage) return 0;
-    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
-    if (!spec) return 0;
-    spec->SetField(Token(key), Value(Double(value)));
-    prim->InvalidateCache();
-    return 1;
+    return SetPrimMetadata(prim, key, Value(value));
 }
 
 static int be_set_prim_metadata_token(NanousdPrim prim, const char* key, const char* value) {
-    if (!prim || !key || !value || !prim->stage) return 0;
-    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
-    if (!spec) return 0;
-    spec->SetField(Token(key), Value(Token(value)));
-    prim->InvalidateCache();
-    return 1;
+    return value ? SetPrimMetadata(prim, key, Value(Token(value))) : 0;
 }
 
 // Token scalar reader
