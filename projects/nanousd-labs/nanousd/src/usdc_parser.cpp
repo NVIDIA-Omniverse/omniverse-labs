@@ -2034,6 +2034,7 @@ private:
             case CrateTypeId::Half: return Value(Value::ArrayTag{}, TypeId::Half, std::vector<Half>{});
             case CrateTypeId::Float: return Value(Value::ArrayTag{}, TypeId::Float, std::vector<Float>{});
             case CrateTypeId::Double: return Value(Value::ArrayTag{}, TypeId::Double, std::vector<Double>{});
+            case CrateTypeId::TimeCode: return Value(Value::ArrayTag{}, TypeId::TimeCode, std::vector<TimeCode>{});
             case CrateTypeId::String: return Value(Value::ArrayTag{}, TypeId::String, std::vector<String>{});
             case CrateTypeId::Token: return Value(Value::ArrayTag{}, TypeId::Token, std::vector<String>{});
             case CrateTypeId::Asset: return Value(Value::ArrayTag{}, TypeId::Asset, std::vector<String>{});

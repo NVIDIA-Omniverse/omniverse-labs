@@ -5,6 +5,7 @@
 #include "nanousd/resource.h"
 #include "unicode_identifier.h"
 #include "time_sample_key.h"
+#include "value_role.h"
 
 #include <algorithm>
 #include <cctype>
@@ -2122,33 +2123,6 @@ private:
         return Value(Value::ArrayTag{}, TypeId::Unknown, std::move(values));
     }
 
-    Role RoleForTypeName(std::string typeName) const {
-        if (typeName.size() >= 2 && typeName.substr(typeName.size() - 2) == "[]") {
-            typeName.resize(typeName.size() - 2);
-        }
-        if (typeName == "color3d" || typeName == "color3f" ||
-            typeName == "color3h" || typeName == "color4d" ||
-            typeName == "color4f" || typeName == "color4h") {
-            return Role::Color;
-        }
-        if (typeName == "normal3d" || typeName == "normal3f") {
-            return Role::Normal;
-        }
-        if (typeName == "point3d" || typeName == "point3f") {
-            return Role::Point;
-        }
-        if (typeName == "vector3d" || typeName == "vector3f") {
-            return Role::Vector;
-        }
-        if (typeName == "frame4d") {
-            return Role::Frame;
-        }
-        if (typeName == "texCoord2d" || typeName == "texCoord2f") {
-            return Role::TexCoord;
-        }
-        return Role::None;
-    }
-
     void ApplyRoleFromTypeName(Value& value, const std::string& typeName) const {
         if (value.IsBlock()) return;
         Role role = RoleForTypeName(typeName);
@@ -2239,7 +2213,7 @@ private:
             return Value(ParseVec<Float, 2>());
         }
         if (typeName == "float3" || typeName == "point3f" || typeName == "normal3f" ||
-            typeName == "vector3f" || typeName == "color3f") {
+            typeName == "vector3f" || typeName == "color3f" || typeName == "texCoord3f") {
             return Value(ParseVec<Float, 3>());
         }
         if (typeName == "float4" || typeName == "color4f") {
@@ -2249,7 +2223,7 @@ private:
             return Value(ParseVec<Double, 2>());
         }
         if (typeName == "double3" || typeName == "point3d" || typeName == "normal3d" ||
-            typeName == "vector3d" || typeName == "color3d") {
+            typeName == "vector3d" || typeName == "color3d" || typeName == "texCoord3d") {
             return Value(ParseVec<Double, 3>());
         }
         if (typeName == "double4" || typeName == "color4d") {
@@ -2264,13 +2238,14 @@ private:
         if (typeName == "int4") {
             return Value(ParseVecInt<4>());
         }
-        if (typeName == "half2") {
+        if (typeName == "half2" || typeName == "texCoord2h") {
             auto v = ParseVec<Float, 2>();
             GfVec2h result;
             result[0] = Half(v[0]); result[1] = Half(v[1]);
             return Value(result);
         }
-        if (typeName == "half3" || typeName == "color3h") {
+        if (typeName == "half3" || typeName == "point3h" || typeName == "normal3h" ||
+            typeName == "vector3h" || typeName == "color3h" || typeName == "texCoord3h") {
             auto v = ParseVec<Float, 3>();
             GfVec3h result;
             for (int i = 0; i < 3; i++) result[i] = Half(v[i]);
@@ -2446,7 +2421,7 @@ private:
         if (elemType == "float2" || elemType == "texCoord2f")
             return ParseTypedArrayOf<GfVec2f>(TypeId::Float2, [this]() { return ParseVec<Float, 2>(); });
         if (elemType == "float3" || elemType == "point3f" || elemType == "normal3f" ||
-            elemType == "vector3f" || elemType == "color3f")
+            elemType == "vector3f" || elemType == "color3f" || elemType == "texCoord3f")
             return ParseTypedArrayOf<GfVec3f>(TypeId::Float3, [this]() { return ParseVec<Float, 3>(); });
         if (elemType == "float4" || elemType == "color4f")
             return ParseTypedArrayOf<GfVec4f>(TypeId::Float4, [this]() { return ParseVec<Float, 4>(); });
@@ -2455,7 +2430,7 @@ private:
         if (elemType == "double2" || elemType == "texCoord2d")
             return ParseTypedArrayOf<GfVec2d>(TypeId::Double2, [this]() { return ParseVec<Double, 2>(); });
         if (elemType == "double3" || elemType == "point3d" || elemType == "normal3d" ||
-            elemType == "vector3d" || elemType == "color3d")
+            elemType == "vector3d" || elemType == "color3d" || elemType == "texCoord3d")
             return ParseTypedArrayOf<GfVec3d>(TypeId::Double3, [this]() { return ParseVec<Double, 3>(); });
         if (elemType == "double4" || elemType == "color4d")
             return ParseTypedArrayOf<GfVec4d>(TypeId::Double4, [this]() { return ParseVec<Double, 4>(); });
@@ -2469,12 +2444,13 @@ private:
             return ParseTypedArrayOf<GfVec4i>(TypeId::Int4, [this]() { return ParseVecInt<4>(); });
 
         // Vec types — half
-        if (elemType == "half2")
+        if (elemType == "half2" || elemType == "texCoord2h")
             return ParseTypedArrayOf<GfVec2h>(TypeId::Half2, [this]() {
                 auto v = ParseVec<Float, 2>();
                 GfVec2h r; r[0] = Half(v[0]); r[1] = Half(v[1]); return r;
             });
-        if (elemType == "half3" || elemType == "color3h")
+        if (elemType == "half3" || elemType == "point3h" || elemType == "normal3h" ||
+            elemType == "vector3h" || elemType == "color3h" || elemType == "texCoord3h")
             return ParseTypedArrayOf<GfVec3h>(TypeId::Half3, [this]() {
                 auto v = ParseVec<Float, 3>();
                 GfVec3h r; for (int i = 0; i < 3; i++) r[i] = Half(v[i]); return r;

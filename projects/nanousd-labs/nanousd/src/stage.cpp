@@ -8,6 +8,7 @@
 #include "nanousd/usd_parser.h"
 #include "path_pool.h"   // for GetCachedPathElements (internal, no-copy element access)
 #include "time_sample_key.h"
+#include "value_role.h"
 
 #include <algorithm>
 #include <chrono>
@@ -152,33 +153,6 @@ static std::optional<Token> GetStrongestAttributeTokenField(
 static Token ComputePrimColorSpaceName(const CompositionGraph* graph,
                                        const PrimIndex* primIndex,
                                        const Path& primPath);
-
-static Role RoleForTypeName(std::string typeName) {
-    if (typeName.size() >= 2 && typeName.substr(typeName.size() - 2) == "[]") {
-        typeName.resize(typeName.size() - 2);
-    }
-    if (typeName == "color3d" || typeName == "color3f" ||
-        typeName == "color3h" || typeName == "color4d" ||
-        typeName == "color4f" || typeName == "color4h") {
-        return Role::Color;
-    }
-    if (typeName == "normal3d" || typeName == "normal3f") {
-        return Role::Normal;
-    }
-    if (typeName == "point3d" || typeName == "point3f") {
-        return Role::Point;
-    }
-    if (typeName == "vector3d" || typeName == "vector3f") {
-        return Role::Vector;
-    }
-    if (typeName == "frame4d") {
-        return Role::Frame;
-    }
-    if (typeName == "texCoord2d" || typeName == "texCoord2f") {
-        return Role::TexCoord;
-    }
-    return Role::None;
-}
 
 static void ApplyRoleFromTypeName(Value& value, const Token& typeName) {
     if (value.IsBlock()) return;

@@ -8990,6 +8990,8 @@ def "Types"
     half2 data = (-1.5, 2.5)
     asset file = @./map.png@
     timecode frame = 101.5
+    timecode[] frames = []
+    texCoord3h[] uv = [(1, 2, 3)]
     double tiny = 4.9406564584124654e-324
 }
 )");
@@ -9000,6 +9002,12 @@ def "Types"
     const auto& layer = read.layer;
     auto* h2 = GetDefault<GfVec2h>(layer, "/Types", "data");
     assert(h2 && float((*h2)[0]) == -1.5f && float((*h2)[1]) == 2.5f);
+    const auto* uv = parsed.layer.GetAttributeSpec(Path::Parse("/Types.uv"));
+    assert(uv && uv->GetField(FieldNames::defaultValue)->GetRole() == Role::TexCoord);
+    auto* coords = GetDefault<std::vector<GfVec3h>>(layer, "/Types", "uv");
+    assert(coords && coords->size() == 1 && float((*coords)[0][2]) == 3);
+    auto* frames = GetDefault<std::vector<TimeCode>>(layer, "/Types", "frames");
+    assert(frames && frames->empty());
     auto* frame = GetDefault<TimeCode>(layer, "/Types", "frame");
     assert(frame && *frame == 101.5);
     auto* tiny = GetDefault<Double>(layer, "/Types", "tiny");
