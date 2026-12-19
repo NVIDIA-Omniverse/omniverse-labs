@@ -839,7 +839,8 @@ private:
     // --- Bootstrap ---
     void ReadBootstrap() {
         tocOffset_ = reader_.ReadU64();
-        reader_.Seek(reader_.Pos() + 8);  // skip reserved
+        // ReadTableOfContents seeks to this offset, so older files with
+        // shorter reserved space remain readable.
     }
 
     // --- Table of Contents ---

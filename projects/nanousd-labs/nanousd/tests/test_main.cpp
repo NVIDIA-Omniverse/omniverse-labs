@@ -1783,7 +1783,9 @@ static void CheckUsdcVersion(const std::vector<uint8_t>& bytes,
                              uint8_t major,
                              uint8_t minor,
                              uint8_t patch) {
-    assert(bytes.size() >= 11);
+    assert(bytes.size() >= 88);
+    assert(ReadLe64(bytes, 16) >= 88);
+    for (size_t pos = 24; pos < 88; pos += 8) assert(ReadLe64(bytes, pos) == 0);
     assert(bytes[8] == major);
     assert(bytes[9] == minor);
     assert(bytes[10] == patch);
@@ -1876,9 +1878,9 @@ void TestSplineUsdcSpecByteEncoding() {
     auto bytes = WriteUsdc(layer);
     CheckUsdcVersion(bytes, 0, 12, 0);
 
-    // Header + bootstrap are 32 bytes. This layer's only offset-encoded
+    // Header + bootstrap are 88 bytes. This layer's only offset-encoded
     // field is the spline, so its value data begins there.
-    const size_t splineOffset = 32;
+    const size_t splineOffset = 88;
     const uint64_t byteCount = ReadLe64(bytes, splineOffset);
     assert(byteCount == 87);
     const size_t payload = splineOffset + 8;

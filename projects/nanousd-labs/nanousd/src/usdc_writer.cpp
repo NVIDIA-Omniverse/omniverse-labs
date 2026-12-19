@@ -1663,7 +1663,8 @@ private:
         // Bootstrap (spec 16.3.8.3)
         size_t tocOffsetPos = out.Pos();
         out.WriteU64(0);  // TOC offset placeholder
-        out.WriteU64(0);  // reserved
+        // The bootstrap reserves eight 64-bit words after the TOC offset.
+        for (int i = 0; i < 8; ++i) out.WriteU64(0);
 
         // Value data block immediately after bootstrap
         out.Align8();
