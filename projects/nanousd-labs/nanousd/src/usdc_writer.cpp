@@ -270,7 +270,7 @@ enum class CrateTypeId : uint8_t {
     UnregisteredValue = 53, UnregisteredValueListOp = 54,
     PayloadListOp = 55,
     TimeCode = 56, PathExpression = 57,
-    Relocates = 58, Splines = 59,
+    Relocates = 58, Splines = 59, Duration = 61,
 };
 
 // Bit flags (spec 16.3.9)
@@ -447,6 +447,9 @@ private:
 
     void RequireCrateType(CrateTypeId type) {
         switch (type) {
+            case CrateTypeId::Duration:
+                RequireCrateMinor(16);
+                break;
             case CrateTypeId::TimeCode:
                 RequireCrateMinor(9);
                 break;
@@ -738,6 +741,7 @@ private:
             case TypeId::Token:    return CrateTypeId::Token;
             case TypeId::Asset:    return CrateTypeId::Asset;
             case TypeId::TimeCode: return CrateTypeId::TimeCode;
+            case TypeId::Duration: return CrateTypeId::Duration;
             case TypeId::Half2:    return CrateTypeId::Half2;
             case TypeId::Half3:    return CrateTypeId::Half3;
             case TypeId::Half4:    return CrateTypeId::Half4;
@@ -893,10 +897,11 @@ private:
                 uint32_t ti = v ? tokens_.AddOrGet(*v) : 0u;
                 return MakeInlinedRep(CrateTypeId::Asset, ti);
             }
-            case TypeId::TimeCode: {
-                // Unlike Double, a scalar timecode has no inline float form.
+            case TypeId::TimeCode:
+            case TypeId::Duration: {
+                // Neither type admits an inline float.
                 auto* v = val.Get<Double>();
-                return EncodeOffsetTimeCode(v ? *v : 0.0);
+                return EncodeOffsetDouble(v ? *v : 0.0, TypeIdToCrateTypeId(tid));
             }
             case TypeId::Half2: {
                 // Two binary16 components fit in the 32-bit inline payload.
@@ -929,11 +934,11 @@ private:
     }
 
     // Encode a Double at an offset
-    uint64_t EncodeOffsetDouble(double v) {
+    uint64_t EncodeOffsetDouble(double v, CrateTypeId type = CrateTypeId::Double) {
         valueData_.Align8();
         size_t offset = valueData_.Pos();
         valueData_.WriteF64(v);
-        return MakeOffsetRep(CrateTypeId::Double, offset);
+        return MakeOffsetRep(type, offset);
     }
 
     uint64_t EncodeOffsetInt64(int64_t v) {
@@ -948,13 +953,6 @@ private:
         size_t offset = valueData_.Pos();
         valueData_.WriteU64(v);
         return MakeOffsetRep(CrateTypeId::UInt64, offset);
-    }
-
-    uint64_t EncodeOffsetTimeCode(double v) {
-        valueData_.Align8();
-        size_t offset = valueData_.Pos();
-        valueData_.WriteF64(v);
-        return MakeOffsetRep(CrateTypeId::TimeCode, offset);
     }
 
     uint64_t EncodeOffsetDictionary(const Dictionary& dict) {
@@ -1300,8 +1298,8 @@ private:
                 }
                 break;
             }
-            case TypeId::TimeCode: {
-                // TimeCode shares Double representation
+            case TypeId::TimeCode:
+            case TypeId::Duration: {
                 auto* arr = val.Get<std::vector<Double>>();
                 if (arr) valueData_.WriteBytes(arr->data(), arr->size() * 8);
                 break;

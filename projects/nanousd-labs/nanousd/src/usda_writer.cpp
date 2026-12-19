@@ -138,6 +138,7 @@ static const char* TypeIdToUsda(TypeId id) {
         case TypeId::Token:   return "token";
         case TypeId::Asset:   return "asset";
         case TypeId::TimeCode:return "timecode";
+        case TypeId::Duration:return "duration";
         case TypeId::Half2:   return "half2";
         case TypeId::Half3:   return "half3";
         case TypeId::Half4:   return "half4";
@@ -207,6 +208,7 @@ static std::string FormatScalar(const Value& val) {
             break;
         case TypeId::Double:
         case TypeId::TimeCode:
+        case TypeId::Duration:
             if (auto* v = val.Get<Double>()) return FormatDouble(*v);
             break;
         case TypeId::String:
@@ -352,6 +354,7 @@ static std::string FormatArray(const Value& val) {
             break;
         case TypeId::Double:
         case TypeId::TimeCode:
+        case TypeId::Duration:
             if (auto* v = val.Get<std::vector<Double>>()) { for (auto x : *v) append(FormatDouble(x)); }
             break;
         case TypeId::String:

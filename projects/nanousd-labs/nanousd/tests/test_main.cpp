@@ -1894,6 +1894,13 @@ void TestSplineUsdcSpecByteEncoding() {
     assert(readAttr);
     const auto* splineValue = readAttr->GetField(FieldNames::spline);
     assert(splineValue && splineValue->Get<Spline>());
+
+    // Bounds are checked before allocation or iteration.
+    bytes[payload + byteCount] = 2;
+    assert(!ParseUsdc(bytes.data(), bytes.size()).success);
+    bytes[payload + byteCount] = 0;
+    std::fill_n(bytes.begin() + splineOffset, 8, 0xff);
+    assert(!ParseUsdc(bytes.data(), bytes.size()).success);
     std::cout << "  Spline USDC spec byte encoding: OK\n";
 }
 
@@ -11387,6 +11394,52 @@ def Scope "Motion"
     std::cout << "  Spline file export and evaluation: OK\n";
 }
 
+void TestRetimeAnimationValues() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def Scope "Model"
+{
+    custom timecode at = 2.5
+    custom duration[] lengths = [2.5, 4]
+    custom duration elapsed.timeSamples = { 0: 3, 4: 5 }
+    double radius.spline = {
+        0: 0; post curve (2, 1.5),
+        6: 12; pre (2, 0); post held,
+    }
+}
+def Scope "Copy" (
+    references = </Model> (offset = 3; scale = 2)
+)
+{
+}
+)");
+    assert(parsed.success);
+    auto stage = Stage::CreateInMemory();
+    stage.GetMutableLayer() = std::move(parsed.layer);
+    assert(stage.Recompose() && !stage.HasCompositionErrors());
+    auto check = [](const Stage& s) {
+        auto prim = s.GetPrimAtPath(Path::Parse("/Copy"));
+        auto at = prim.GetAttribute("at").Get();
+        assert(at.found && at.value.GetTypeId() == TypeId::TimeCode);
+        assert(*at.value.Get<Double>() == 8);
+        auto lengths = prim.GetAttribute("lengths").Get();
+        assert(lengths.found && lengths.value.GetTypeId() == TypeId::Duration);
+        const auto* values = lengths.value.Get<std::vector<Double>>();
+        assert(values && *values == std::vector<Double>({5, 8}));
+        auto elapsed = prim.GetAttribute("elapsed").Get(UsdTimeCode(7.0));
+        assert(elapsed.found && elapsed.value.GetTypeId() == TypeId::Duration);
+        assert(*elapsed.value.Get<Double>() == 8);
+        auto radius = prim.GetAttribute("radius").Get(UsdTimeCode(9.0));
+        assert(radius.found && std::abs(*radius.value.Get<Double>() - 7.125) < 1e-12);
+    };
+    check(stage);
+    auto bytes = WriteUsdc(FlattenStageForExport(stage));
+    assert(bytes.size() > 9 && bytes[9] == 16);
+    auto saved = ParseUsdc(bytes.data(), bytes.size());
+    assert(saved.success);
+    check(Stage::CreateFromComposedLayer(std::move(saved.layer)));
+    std::cout << "  Retimed timecodes, durations and splines: OK\n";
+}
+
 void TestFlattenSamplesClipValues() {
     auto stage = Stage::Open("tests/clips/stage_clips_simple.usda");
     assert(stage.IsValid());
@@ -11791,6 +11844,7 @@ int main() {
     TestFlattenSamplesStrongDefaultOverWeakTimeSamples();
     TestFlattenBakesSplineToTimeSamples();
     TestExportKeepsSplineData();
+    TestRetimeAnimationValues();
     TestFlattenSamplesClipValues();
     TestStageClipCachePersists();
     TestClipsAutoManifestIncludesAllClipAttrs();

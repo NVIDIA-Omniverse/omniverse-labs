@@ -362,7 +362,7 @@ enum class CrateTypeId : uint8_t {
     UnregisteredValue = 53, UnregisteredValueListOp = 54,
     PayloadListOp = 55,
     TimeCode = 56, PathExpression = 57,
-    Relocates = 58, Splines = 59,
+    Relocates = 58, Splines = 59, AnimationBlock = 60, Duration = 61,
 };
 
 // ============================================================
@@ -378,6 +378,15 @@ struct ValueRep {
     bool IsArray() const { return (GetFlags() & 0x80) != 0; }
     bool IsInlined() const { return (GetFlags() & 0x40) != 0; }
     bool IsCompressed() const { return (GetFlags() & 0x20) != 0; }
+
+    // Composing these operations as ordinary arrays or empty defaults
+    // would change the result on save. Check before deferring any fields.
+    void CheckSupported() const {
+        if (GetFlags() & 0x10)
+            throw std::runtime_error("Unsupported USDC array edit. Flatten the layer with OpenUSD.");
+        if (GetType() == CrateTypeId::AnimationBlock)
+            throw std::runtime_error("Unsupported USDC AnimationBlock. Flatten the layer with OpenUSD.");
+    }
 };
 
 // ============================================================
@@ -443,6 +452,7 @@ TypeId CrateTypeIdToTypeId(CrateTypeId ct) {
         case CrateTypeId::Half4:    return TypeId::Half4;
         case CrateTypeId::Int4:     return TypeId::Int4;
         case CrateTypeId::TimeCode: return TypeId::TimeCode;
+        case CrateTypeId::Duration: return TypeId::Duration;
         default: return TypeId::Unknown;
     }
 }
@@ -464,7 +474,7 @@ bool IsLazyEligibleArray(CrateTypeId ct) {
         case CrateTypeId::Half2: case CrateTypeId::Half3: case CrateTypeId::Half4:
         case CrateTypeId::Matrix2d: case CrateTypeId::Matrix3d: case CrateTypeId::Matrix4d:
         case CrateTypeId::Quatd: case CrateTypeId::Quatf: case CrateTypeId::Quath:
-        case CrateTypeId::TimeCode:
+        case CrateTypeId::TimeCode: case CrateTypeId::Duration:
             return true;
         default:
             return false;
@@ -619,6 +629,7 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
         LAZY_POD(Quatf, GfQuatf)
         LAZY_POD(Quath, GfQuath)
         LAZY_POD(TimeCode, Double)
+        LAZY_POD(Duration, Double)
         #undef LAZY_POD
         default: break;
     }
@@ -941,6 +952,7 @@ private:
         fieldValueReps_.resize(static_cast<size_t>(numFields));
         for (size_t i = 0; i < fieldValueReps_.size(); ++i) {
             std::memcpy(&fieldValueReps_[i].data, decompressed.data() + i * 8, 8);
+            fieldValueReps_[i].CheckSupported();
         }
 
         reader_.Seek(reader_.Pos() + static_cast<size_t>(valueDataSize));
@@ -1167,6 +1179,7 @@ private:
     unsigned valueDepth_ = 0;
 
     Value DecodeValue(const ValueRep& rep) {
+        rep.CheckSupported();
         if (valueDepth_ >= 128)
             throw std::runtime_error("USDC value nesting too deep");
         struct Guard {
@@ -1359,6 +1372,7 @@ private:
             case CrateTypeId::Float: return Value(reader_.ReadF32());
             case CrateTypeId::Double: return Value(reader_.ReadF64());
             case CrateTypeId::TimeCode: return Value(reader_.ReadF64(), nullptr);
+            case CrateTypeId::Duration: return Value(Value::DurationTag{}, reader_.ReadF64());
             case CrateTypeId::String: return Value(GetString(reader_.ReadU32()));
             case CrateTypeId::Token: return Value(Token(GetToken(reader_.ReadU32())));
             case CrateTypeId::Asset: return Value(Value::AssetTag{}, GetString(reader_.ReadU32()));
@@ -1516,17 +1530,13 @@ private:
     }
 
     Value ReadSpline() {
-        uint64_t byteCount = reader_.ReadU64();
-        if (byteCount > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
-            throw std::runtime_error("USDC spline data too large");
-        }
-        std::vector<uint8_t> bytes(static_cast<size_t>(byteCount));
-        if (!bytes.empty() && !reader_.ReadBytes(bytes.data(), bytes.size())) {
+        RequireSplineBytes(reader_, 8);
+        const uint64_t byteCount = reader_.ReadU64();
+        if (byteCount > reader_.Remaining())
             throw std::runtime_error("USDC spline data truncated");
-        }
-
+        BinaryReader splineReader(reader_.Data() + reader_.Pos(), static_cast<size_t>(byteCount));
+        reader_.Seek(reader_.Pos() + static_cast<size_t>(byteCount));
         Spline s;
-        BinaryReader splineReader(bytes.data(), bytes.size());
         RequireSplineBytes(splineReader, 2);
 
         const uint8_t firstFlags = splineReader.ReadU8();
@@ -1607,6 +1617,8 @@ private:
                 k.dualValued = dualValued;
                 k.nextInterpolationMode = interpolation;
                 k.time = splineReader.ReadF64();
+                if (!std::isfinite(k.time) || (i && k.time <= s.knots.back().time))
+                    throw std::runtime_error("Invalid USDC spline knot order");
                 k.value = ReadSplineTypedValue(splineReader, dataType);
                 k.preValue = dualValued
                     ? ReadSplineTypedValue(splineReader, dataType)
@@ -1630,14 +1642,18 @@ private:
             }
         }
 
-        uint64_t customDataCount = reader_.ReadU64();
+        RequireSplineBytes(reader_, 8);
+        const uint64_t customDataCount = reader_.ReadU64();
+        if (customDataCount > s.knots.size())
+            throw std::runtime_error("Invalid USDC spline custom data count");
         for (uint64_t i = 0; i < customDataCount; ++i) {
+            RequireSplineBytes(reader_, 16);
             const double t = reader_.ReadF64();
-            auto data = ReadDictionary();
             auto knot = std::lower_bound(s.knots.begin(), s.knots.end(), t,
                 [](const SplineKnot& k, double time) { return k.time < time; });
-            if (knot != s.knots.end() && knot->time == t)
-                knot->customData = std::make_shared<Dictionary>(std::move(data));
+            if (knot == s.knots.end() || knot->time != t || knot->customData)
+                throw std::runtime_error("Invalid USDC spline custom data time");
+            knot->customData = std::make_shared<Dictionary>(ReadDictionary());
         }
 
         return Value(std::move(s));
@@ -2078,6 +2094,7 @@ private:
             case CrateTypeId::Float: return Value(Value::ArrayTag{}, TypeId::Float, std::vector<Float>{});
             case CrateTypeId::Double: return Value(Value::ArrayTag{}, TypeId::Double, std::vector<Double>{});
             case CrateTypeId::TimeCode: return Value(Value::ArrayTag{}, TypeId::TimeCode, std::vector<TimeCode>{});
+            case CrateTypeId::Duration: return Value(Value::ArrayTag{}, TypeId::Duration, std::vector<Double>{});
             case CrateTypeId::String: return Value(Value::ArrayTag{}, TypeId::String, std::vector<String>{});
             case CrateTypeId::Token: return Value(Value::ArrayTag{}, TypeId::Token, std::vector<String>{});
             case CrateTypeId::Asset: return Value(Value::ArrayTag{}, TypeId::Asset, std::vector<String>{});
@@ -2172,6 +2189,7 @@ private:
             case CrateTypeId::Quatf: return ReadUncompressedPodArray<GfQuatf, TypeId::Quatf>(n);
             case CrateTypeId::Quath: return ReadUncompressedPodArray<GfQuath, TypeId::Quath>(n);
             case CrateTypeId::TimeCode: return ReadUncompressedPodArray<Double, TypeId::TimeCode>(n);
+            case CrateTypeId::Duration: return ReadUncompressedPodArray<Double, TypeId::Duration>(n);
             default: return Value();
         }
     }

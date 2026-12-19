@@ -739,10 +739,32 @@ private:
         }
         // Skip whitespace (not newline-based comments)
         while (!AtEnd() && (Peek() == ' ' || Peek() == '\t')) Advance();
-        if (!MatchStr("1.0") && !MatchStr("1.1") && !MatchStr("1.3")) {
-            Error("Unsupported USDA version");
+        // Compare complete version components so 1.10 is not read as 1.1.
+        auto component = [&]() {
+            if (Peek() < '0' || Peek() > '9') Error("Invalid USDA version");
+            unsigned v = 0;
+            while (!AtEnd() && Peek() >= '0' && Peek() <= '9') {
+                v = 10 * v + (Peek() - '0');
+                if (v > 255) Error("Invalid USDA version");
+                Advance();
+            }
+            return v;
+        };
+        if (component() != 1 || !MatchStr(".")) Error("Unsupported USDA version");
+        const auto minor = component();
+        unsigned patch = 0;
+        if (MatchStr(".")) {
+            // Existing 1.0 assets use arbitrary-length numeric patch IDs.
+            if (minor == 0) {
+                if (Peek() < '0' || Peek() > '9') Error("Invalid USDA version");
+                while (!AtEnd() && Peek() >= '0' && Peek() <= '9') Advance();
+            } else {
+                patch = component();
+            }
         }
-        // Skip rest of version line (may have extra version components like 1.0.32)
+        if (minor > 4 || (minor == 4 && patch != 0) ||
+            (!AtEnd() && !std::isspace(static_cast<unsigned char>(Peek()))))
+            Error("Unsupported USDA version");
         while (!AtEnd() && Peek() != '\n') Advance();
     }
 
@@ -1815,6 +1837,7 @@ private:
     void ParseSplineKnot(Spline& spline) {
         SplineKnot knot;
         knot.time = ParseSplineNumber();
+        if (!std::isfinite(knot.time)) Error("Expected a finite spline knot time");
         ExpectSplineChar(':');
         knot.value = ParseSplineNumber();
         knot.preValue = knot.value;  // single-valued unless `&` authored
@@ -2144,6 +2167,8 @@ private:
     // Parse a typed value based on the type name
     Value ParseTypedValue(const std::string& typeName) {
         SkipWhitespaceAndComments();
+        if (PeekIdentifier("AnimationBlock"))
+            Error("Unsupported USDA AnimationBlock. Flatten the layer with OpenUSD.");
 
         // Value block
         if (PeekIdentifier("None")) {
@@ -2160,6 +2185,8 @@ private:
         }
 
         if (isArray) {
+            if (PeekIdentifier("edit"))
+                Error("Unsupported USDA array edit. Flatten the layer with OpenUSD.");
             Value value = ParseTypedArray(baseType);
             ApplyRoleFromTypeName(value, typeName);
             return value;
@@ -2215,6 +2242,9 @@ private:
         }
         if (typeName == "asset") {
             return Value(Value::AssetTag{}, ParseAssetRef());
+        }
+        if (typeName == "duration") {
+            return Value(Value::DurationTag{}, ParseNumber());
         }
         if (typeName == "timecode") {
             return Value(static_cast<TimeCode>(ParseNumber()), nullptr);
@@ -2424,6 +2454,8 @@ private:
             return ParseTypedArrayOf<Token>(TypeId::Token, [this]() { return Token(ParseQuotedString()); });
         if (elemType == "asset")
             return ParseTypedArrayOf<String>(TypeId::Asset, [this]() { return ParseAssetRef(); });
+        if (elemType == "duration")
+            return ParseTypedArrayOf<Double>(TypeId::Duration, [this]() { return ParseNumber(); });
         if (elemType == "timecode")
             return ParseTypedArrayOf<TimeCode>(TypeId::TimeCode, [this]() {
                 return static_cast<TimeCode>(ParseNumber());

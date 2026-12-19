@@ -716,14 +716,22 @@ Value LinearInterpolate(const Value& lower, const Value& upper, double t) {
             return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
     }
     if (auto* a = lower.Get<Double>()) {
-        if (auto* b = upper.Get<Double>())
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
+        if (auto* b = upper.Get<Double>()) {
+            const auto v = Lerp(*a, *b, t);
+            if (lower.GetTypeId() == TypeId::TimeCode) return Value(v, nullptr);
+            if (lower.GetTypeId() == TypeId::Duration) return Value(Value::DurationTag{}, v);
+            return PreserveInterpolatedRole(Value(v), lower, upper);
+        }
     }
-    if (lower.GetTypeId() == TypeId::TimeCode) {
-        auto* a = lower.Get<TimeCode>();
-        auto* b = upper.Get<TimeCode>();
-        if (a && b)
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t), nullptr), lower, upper);
+    if (auto* a = lower.Get<std::vector<Double>>()) {
+        auto* b = upper.Get<std::vector<Double>>();
+        if (b && a->size() == b->size() && lower.GetTypeId() == upper.GetTypeId()) {
+            std::vector<Double> values;
+            values.reserve(a->size());
+            for (size_t i = 0; i < a->size(); ++i)
+                values.push_back(Lerp((*a)[i], (*b)[i], t));
+            return Value(Value::ArrayTag{}, lower.GetTypeId(), std::move(values));
+        }
     }
     if (auto* a = lower.Get<GfVec2h>()) {
         if (auto* b = upper.Get<GfVec2h>())
@@ -850,13 +858,28 @@ UsdResolvedValue ResolveTimeSample(const Dictionary& samples, double time,
 namespace {
 
 // Remap time samples in a Dictionary according to a retiming
+// Layer offsets move an absolute timecode, while only the scale
+// affects a duration. Ordinary doubles are independent of both.
+static Value RetimeValue(Value v, const Retiming& timing) {
+    const auto type = v.GetTypeId();
+    if (type != TypeId::TimeCode && type != TypeId::Duration) return v;
+    const double offset = type == TypeId::TimeCode ? timing.offset : 0.0;
+    if (timing.scale == 1 && offset == 0) return v;
+    if (auto* values = v.Get<std::vector<Double>>()) {
+        for (double& x : *values) x = x * timing.scale + offset;
+    } else if (auto* x = v.Get<Double>()) {
+        *x = *x * timing.scale + offset;
+    }
+    return v;
+}
+
 Dictionary RemapTimeSamples(const Dictionary& samples, const Retiming& retiming) {
     if (retiming.offset == 0.0 && retiming.scale == 1.0) return samples;
     Dictionary remapped;
     for (const auto& [timeStr, value] : samples) {
         double t = std::stod(timeStr);
         double newTime = t * retiming.scale + retiming.offset;
-        remapped[TimeSampleKey(newTime)] = value;
+        remapped[TimeSampleKey(newTime)] = RetimeValue(value, retiming);
     }
     return remapped;
 }
@@ -1213,7 +1236,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         ResolveAssetValue(copy, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         return {std::move(copy), true};
                     }
-                    return {*authored, true};
+                    return {RetimeValue(*authored, entry.retiming), true};
                 }
             }
             auto* fb = GetFallback();
@@ -1276,6 +1299,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                                 if (resolved.value.GetTypeId() == TypeId::Asset && graph_->resolver) {
                                     ResolveAssetValue(resolved.value, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                                 }
+                                resolved.value = RetimeValue(std::move(resolved.value), entry.retiming);
                                 return resolved;
                             }
                             auto* fb = GetFallback();
@@ -1296,7 +1320,8 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                     if (type.GetString() == "half") return {Value(Half(static_cast<float>(v))), true};
                     if (type.GetString() == "timecode")
                         return {Value(v * entry.retiming.scale + entry.retiming.offset, nullptr), true};
-                    if (type.GetString() == "duration") return {Value(v * entry.retiming.scale), true};
+                    if (type.GetString() == "duration")
+                        return {Value(Value::DurationTag{}, v * entry.retiming.scale), true};
                     return {std::move(*value), true};
                 }
                 auto* authored = spec->GetField(FieldNames::defaultValue);
@@ -1311,7 +1336,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         ResolveAssetValue(copy, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         return {std::move(copy), true};
                     }
-                    return {*authored, true};
+                    return {RetimeValue(*authored, entry.retiming), true};
                 }
             }
 
@@ -1338,7 +1363,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         if (v->GetTypeId() == TypeId::Asset && graph_->resolver) {
                             ResolveAssetValue(*v, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         }
-                        return {std::move(*v), true};
+                        return {RetimeValue(std::move(*v), entry.retiming), true};
                     }
                 }
             }
@@ -4038,7 +4063,7 @@ static std::optional<Value> ResolveFlattenDefaultValue(
 
             const auto* authored = spec->GetField(FieldNames::defaultValue);
             if (!authored) continue;
-            Value copy = *authored;
+            Value copy = RetimeValue(*authored, entry.retiming);
             if (resolver) {
                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
                                         resolver);

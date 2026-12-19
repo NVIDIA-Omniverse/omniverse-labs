@@ -217,6 +217,8 @@ public:
     Value(AssetTag, std::string&& v) : type_(TypeId::Asset), data_(std::move(v)) {}
 
     Value(TimeCode v, std::nullptr_t) : type_(TypeId::TimeCode), data_(v) {}
+    struct DurationTag {};
+    Value(DurationTag, Double v) : type_(TypeId::Duration), data_(v) {}
 
     // Dimensioned types — half precision
     Value(GfVec2h v)    : type_(TypeId::Half2),    data_(v) {}

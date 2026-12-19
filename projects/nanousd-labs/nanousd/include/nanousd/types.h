@@ -332,6 +332,7 @@ enum class TypeId {
     Dictionary,
     // Specialized (§7.4.2.4 — carries a Spline struct via Value::Get<Spline>)
     Spline,
+    Duration,  // Keep the existing TypeId values stable.
     // Arrays use the scalar/dimensioned TypeId + isArray flag
 };
 
