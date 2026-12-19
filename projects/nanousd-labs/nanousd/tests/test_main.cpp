@@ -9152,6 +9152,15 @@ def Xform "Root" (
     auto sizes = prim.GetAttribute("sizes").Get(UsdTimeCode(2));
     auto* values = sizes.value.Get<std::vector<Float>>();
     assert(values && *values == std::vector<Float>({3, 4}));
+    // Array samples have a count of their own, independent of the times.
+    auto truncated = bytes;
+    const float sample[] = {3, 4};
+    auto first = reinterpret_cast<const uint8_t*>(sample);
+    auto dataPos = std::search(truncated.begin(), truncated.end(), first, first + sizeof(sample));
+    assert(dataPos != truncated.end() && dataPos - truncated.begin() >= 8);
+    std::fill(dataPos - 8, dataPos, uint8_t(0xff));
+    assert(!ParseUsdc(truncated.data(), truncated.size()).success);
+
     // Locate two adjacent time codes in the double vector and corrupt
     // its count. A reader must reject it before trying to allocate.
     const double times[] = {2.0000001, 2.0000002};

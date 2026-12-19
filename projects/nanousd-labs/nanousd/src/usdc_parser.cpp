@@ -578,6 +578,7 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
     // Uncompressed read for all POD types
     switch (type) {
         case CrateTypeId::Bool: {
+            if (n > reader.Remaining()) { outSize = 0; return; }
             std::vector<Bool> arr(n);
             for (size_t i = 0; i < n; ++i) {
                 uint8_t b = 0; reader.ReadBytes(&b, 1);
@@ -586,6 +587,7 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
             outData = std::move(arr); return;
         }
         #define LAZY_POD(CT, T) case CrateTypeId::CT: { \
+            if (n > reader.Remaining() / sizeof(T)) { outSize = 0; return; } \
             std::vector<T> arr(static_cast<size_t>(n)); \
             reader.ReadBytes(arr.data(), static_cast<size_t>(n) * sizeof(T)); \
             outData = std::move(arr); return; }
@@ -615,11 +617,7 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
         LAZY_POD(Quatd, GfQuatd)
         LAZY_POD(Quatf, GfQuatf)
         LAZY_POD(Quath, GfQuath)
-        case CrateTypeId::TimeCode: {
-            std::vector<Double> arr(static_cast<size_t>(n));
-            reader.ReadBytes(arr.data(), static_cast<size_t>(n) * sizeof(Double));
-            outData = std::move(arr); return;
-        }
+        LAZY_POD(TimeCode, Double)
         #undef LAZY_POD
         default: break;
     }
@@ -1681,7 +1679,19 @@ private:
             SeekToValue();
             ValueRep rep;
             reader_.Read(&rep.data);
-            if (legacy) reader_.Seek(nextKey);
+            if (legacy) {
+                // The old writer collected values in a separate buffer.
+                // It rebased top-level fields, but not the representations
+                // inside a dictionary. Its value area began at byte 32.
+                constexpr size_t oldValueBase = 32;
+                if (!rep.IsInlined() && !(rep.IsArray() && rep.GetPayload() == 0)) {
+                    if (reader_.Size() <= oldValueBase ||
+                        rep.GetPayload() >= reader_.Size() - oldValueBase)
+                        throw std::runtime_error("Invalid legacy USDC value offset");
+                    rep.data += oldValueBase;
+                }
+                reader_.Seek(nextKey);
+            }
             dict[legacy ? GetToken(key) : GetString(key)] = DecodeValue(rep);
         }
         return dict;
@@ -2063,6 +2073,8 @@ private:
 
     template <typename T, TypeId TID>
     Value ReadUncompressedPodArray(size_t n) {
+        if (n > reader_.Remaining() / sizeof(T))
+            throw std::runtime_error("USDC array truncated");
         std::vector<T> arr(n);
         reader_.ReadBytes(arr.data(), n * sizeof(T));
         return Value(Value::ArrayTag{}, TID, std::move(arr));
@@ -2080,6 +2092,10 @@ private:
     }
 
     Value DecodeUncompressedArray(CrateTypeId type, size_t n) {
+        if (n > reader_.Remaining()) throw std::runtime_error("USDC array truncated");
+        if ((type == CrateTypeId::String || type == CrateTypeId::Token ||
+             type == CrateTypeId::Asset) && n > reader_.Remaining() / sizeof(uint32_t))
+            throw std::runtime_error("USDC array indices truncated");
         switch (type) {
             case CrateTypeId::Bool: return ReadUncompressedBoolArray(n);
             case CrateTypeId::UChar: return ReadUncompressedPodArray<UChar, TypeId::UChar>(n);
