@@ -2320,13 +2320,6 @@ public:
             }
             return;
         }
-        if (fieldTok == FieldNames::variability) {
-            if (auto* intVal = val.Get<Int>()) {
-                spec.SetField(fieldTok, *intVal == 1 ?
-                    Value(String("uniform")) : Value(String("varying")));
-            }
-            return;
-        }
         if (fieldTok == FieldNames::typeName) {
             if (auto* t = val.Get<Token>()) {
                 spec.SetTypeName(*t);
@@ -2521,18 +2514,7 @@ Value UsdcReaderState::DecodeField(uint32_t fieldsetIdx,
         if (tokens[tokIdx] != wantedName && tokens[tokIdx] != alternateName)
             continue;
 
-        Value val = DecodeFieldByIdx(this, fieldIdx);
-        // Apply per-field transforms that the old eager-path
-        // ApplyField did (variability Int → "uniform"/"varying"
-        // string is the one that matters for legacy callers; other
-        // transforms are no-ops once the value is in fields_).
-        if (fieldName == FieldNames::variability) {
-            if (auto* iv = val.Get<Int>()) {
-                return *iv == 1 ? Value(String("uniform"))
-                                : Value(String("varying"));
-            }
-        }
-        return val;
+        return DecodeFieldByIdx(this, fieldIdx);
     }
     return Value();
 }

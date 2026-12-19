@@ -864,21 +864,8 @@ static void WriteAttributeByName(std::ostringstream& out,
         else if (auto* sv = tv->Get<String>()) typeName = *sv;
     }
 
-    // Variability prefix
-    const char* varPfx = "";
-    if (auto* vv = spec.GetField(FieldNames::variability)) {
-        if (auto* iv = vv->Get<Int>()) {
-            if (*iv == static_cast<Int>(Variability::Uniform)) varPfx = "uniform ";
-        }
-    }
-
-    // Custom prefix
-    const char* custPfx = "";
-    if (auto* cv = spec.GetField(FieldNames::custom)) {
-        if (auto* bv = cv->Get<Bool>()) {
-            if (*bv) custPfx = "custom ";
-        }
-    }
+    const char* varPfx = spec.GetVariability() == Variability::Uniform ? "uniform " : "";
+    const char* custPfx = spec.GetCustom() ? "custom " : "";
 
     // Collect attribute metadata (for metadata block)
     std::vector<std::pair<std::string, const Value*>> attrMeta;
@@ -1027,7 +1014,9 @@ static void WriteAttributeByName(std::ostringstream& out,
 static void WriteRelationshipByName(std::ostringstream& out,
                                     const std::string& propName,
                                     const Spec& spec, const std::string& indent) {
-    out << indent << "rel " << propName;
+    out << indent;
+    if (spec.GetCustom()) out << "custom ";
+    out << "rel " << propName;
 
     if (auto* tf = spec.GetField(FieldNames::targetPaths)) {
         // Emit a path-typed listop. After the parser change targetPaths

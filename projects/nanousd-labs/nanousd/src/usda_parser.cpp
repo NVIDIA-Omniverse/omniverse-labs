@@ -1527,6 +1527,9 @@ private:
         auto* existing = layer_.GetSpec(attrPath);
         if (existing) {
             for (const auto& [key, val] : attrSpec.GetFields()) {
+                // A .connect or .timeSamples declaration can follow a
+                // custom attribute without repeating its custom qualifier.
+                if (key == "custom" && existing->GetCustom()) continue;
                 existing->SetField(Token(key), val);
             }
         } else {
@@ -1872,7 +1875,8 @@ private:
         if (existingSpec && existingSpec->GetType() == SpecType::Relationship) {
             relSpec = *existingSpec;
         }
-        relSpec.SetCustom(isCustom);
+        relSpec.SetCustom(isCustom || relSpec.GetCustom());
+        relSpec.SetVariability(Variability::Uniform);
 
         SkipWhitespaceAndComments();
 

@@ -8965,6 +8965,7 @@ def Xform "Root" (
         1: [1, 2],
         2: [3, 4],
     }
+    uniform token mode = "left"
     custom rel peer = </Root>
 }
 )");
@@ -8974,6 +8975,17 @@ def Xform "Root" (
     assert(read.success);
     const auto* root = read.layer.GetSpec(Path::Parse("/Root"));
     assert(root);
+    for (const Layer* layer : {&parsed.layer, &read.layer}) {
+        auto* heightSpec = layer->GetAttributeSpec(Path::Parse("/Root.height"));
+        auto* mode = layer->GetAttributeSpec(Path::Parse("/Root.mode"));
+        auto* peer = layer->GetRelationshipSpec(Path::Parse("/Root.peer"));
+        assert(heightSpec && heightSpec->GetCustom());
+        assert(mode && mode->GetVariability() == Variability::Uniform);
+        assert(peer && peer->GetCustom() && peer->GetVariability() == Variability::Uniform);
+        auto text = WriteUsda(*layer);
+        assert(text.find("custom rel peer") != std::string::npos);
+        assert(text.find("uniform token mode") != std::string::npos);
+    }
     const auto* data = root->GetField(Token("customData"));
     assert(data && data->Get<Dictionary>());
     const auto& dict = *data->Get<Dictionary>();

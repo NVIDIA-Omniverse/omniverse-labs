@@ -863,8 +863,7 @@ private:
             }
             // From Spec::SetSpecifier -> stored as Int
         }
-        // "variability" from the parser: stored as string "uniform"/"varying"
-        // but on write we need to emit as CrateTypeId::Variability
+        // Accept the legacy string encoding as well as Spec::SetVariability.
         if (fieldName == "variability") {
             uint32_t v = 0; // Varying
             if (auto* s = val.Get<String>()) {
