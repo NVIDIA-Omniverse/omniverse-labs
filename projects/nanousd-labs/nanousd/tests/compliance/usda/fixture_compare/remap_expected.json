@@ -7,7 +7,7 @@
       "defined":true,
       "abstract":false,
       "instanceable":false,
-      "children":["Local","Shader","Materials"],
+      "children":["Shader","Materials","Local"],
       "properties":[
         {"kind":"attribute","name":"externalInput","type":"float"},
         {"kind":"relationship","name":"externalTarget","targets":[]},
@@ -15,17 +15,6 @@
         {"kind":"attribute","name":"localInput","type":"float","connections":["/Instance/Local.outputs:value"]},
         {"kind":"relationship","name":"localTarget","targets":["/Instance/Local"]},
         {"kind":"relationship","name":"material:binding","targets":["/Instance/Materials/Preview"]}
-      ]
-    },
-    {
-      "path":"/Instance/Local",
-      "type":"Scope",
-      "defined":true,
-      "abstract":false,
-      "instanceable":false,
-      "children":[],
-      "properties":[
-        {"kind":"attribute","name":"outputs:value","type":"float","default":1}
       ]
     },
     {
@@ -59,6 +48,17 @@
       "children":[],
       "properties":[
 
+      ]
+    },
+    {
+      "path":"/Instance/Local",
+      "type":"Scope",
+      "defined":true,
+      "abstract":false,
+      "instanceable":false,
+      "children":[],
+      "properties":[
+        {"kind":"attribute","name":"outputs:value","type":"float","default":1}
       ]
     },
     {

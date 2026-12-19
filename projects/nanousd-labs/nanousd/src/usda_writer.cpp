@@ -138,6 +138,7 @@ static const char* TypeIdToUsda(TypeId id) {
         case TypeId::Token:   return "token";
         case TypeId::Asset:   return "asset";
         case TypeId::TimeCode:return "timecode";
+        case TypeId::Duration:return "duration";
         case TypeId::Half2:   return "half2";
         case TypeId::Half3:   return "half3";
         case TypeId::Half4:   return "half4";
@@ -207,6 +208,7 @@ static std::string FormatScalar(const Value& val) {
             break;
         case TypeId::Double:
         case TypeId::TimeCode:
+        case TypeId::Duration:
             if (auto* v = val.Get<Double>()) return FormatDouble(*v);
             break;
         case TypeId::String:
@@ -352,6 +354,7 @@ static std::string FormatArray(const Value& val) {
             break;
         case TypeId::Double:
         case TypeId::TimeCode:
+        case TypeId::Duration:
             if (auto* v = val.Get<std::vector<Double>>()) { for (auto x : *v) append(FormatDouble(x)); }
             break;
         case TypeId::String:
@@ -537,9 +540,9 @@ static const char* ExtrapolationModeName(ExtrapolationMode m) {
     case ExtrapolationMode::Held:          return "held";
     case ExtrapolationMode::Linear:        return "linear";
     case ExtrapolationMode::Sloped:        return "sloped";
-    case ExtrapolationMode::LoopRepeat:    return "looprepeat";
-    case ExtrapolationMode::LoopReset:     return "loopreset";
-    case ExtrapolationMode::LoopOscillate: return "looposcillate";
+    case ExtrapolationMode::LoopRepeat:    return "loop repeat";
+    case ExtrapolationMode::LoopReset:     return "loop reset";
+    case ExtrapolationMode::LoopOscillate: return "loop oscillate";
     }
     return "held";
 }
@@ -554,11 +557,19 @@ static const char* InterpolationModeName(InterpolationMode m) {
     return "held";
 }
 
+// Only splines with new syntax need a newer header. Track this as
+// properties are written to avoid an extra pass over every spec.
+struct UsdaOutput : std::ostringstream {
+    unsigned minor = 0;
+};
+
 // Emit a Spline value in USDA syntax starting at the '{' on its own
 // line at the given indent. Only non-default fields are written,
 // keeping round-tripped output minimal and deterministic.
-static void WriteSplineBlock(std::ostringstream& out, const Spline& s,
+static void WriteSplineBlock(UsdaOutput& out, const Spline& s,
                               const std::string& indent) {
+    if (s.preLoopBoundary || s.postLoopBoundary) out.minor = 3;
+    else if (!out.minor && s.HasTangentAlgorithms()) out.minor = 1;
     const std::string ki = indent + "    ";
     out << "{\n";
 
@@ -567,16 +578,19 @@ static void WriteSplineBlock(std::ostringstream& out, const Spline& s,
         << ",\n";
 
     // Extrapolation clauses — emit only when non-default (Held, slope 0).
-    auto emitExtrap = [&](const char* side, ExtrapolationMode m, double slope) {
+    auto emitExtrap = [&](const char* side, ExtrapolationMode m, double slope,
+                          std::optional<double> boundary) {
         if (m == ExtrapolationMode::Held && slope == 0.0) return;
         out << ki << side << ": " << ExtrapolationModeName(m);
         if (m == ExtrapolationMode::Sloped) {
             out << "(" << FormatDouble(slope) << ")";
+        } else if (boundary) {
+            out << "(" << FormatDouble(*boundary) << ")";
         }
         out << ",\n";
     };
-    emitExtrap("pre",  s.preExtrapolationMode,  s.preExtrapolationSlope);
-    emitExtrap("post", s.postExtrapolationMode, s.postExtrapolationSlope);
+    emitExtrap("pre", s.preExtrapolationMode, s.preExtrapolationSlope, s.preLoopBoundary);
+    emitExtrap("post", s.postExtrapolationMode, s.postExtrapolationSlope, s.postLoopBoundary);
 
     // Loop parameters — only if any field diverges from defaults.
     const auto& lp = s.loopParameters;
@@ -597,27 +611,31 @@ static void WriteSplineBlock(std::ostringstream& out, const Spline& s,
               [](const SplineKnot& a, const SplineKnot& b) {
                   return a.time < b.time;
               });
+    auto writeTangent = [&](double width, double slope, TangentAlgorithm algorithm) {
+        out << " (";
+        if (s.curveType != CurveType::Hermite)
+            out << FormatDouble(width) << ", ";
+        out << FormatDouble(slope);
+        if (algorithm == TangentAlgorithm::AutoEase) out << ", autoEase";
+        if (algorithm == TangentAlgorithm::Custom) out << ", custom";
+        out << ")";
+    };
+    InterpolationMode previous = InterpolationMode::Curve;
     for (const auto& k : sorted) {
-        out << ki << FormatDouble(k.time) << ": " << FormatDouble(k.value);
-        if (k.preValue != k.value) {
-            out << " & " << FormatDouble(k.preValue);
+        out << ki << FormatDouble(k.time) << ": ";
+        if (k.IsDual()) out << FormatDouble(k.preValue) << " & ";
+        out << FormatDouble(k.value);
+        if (previous == InterpolationMode::Curve) {
+            out << "; pre";
+            writeTangent(k.preTangentWidth, k.preTangentSlope, k.preAlgorithm);
         }
-        if (k.preTangentSlope != 0.0 || k.preTangentWidth != 0.0) {
-            out << "; pre (" << FormatDouble(k.preTangentSlope) << ", "
-                << FormatDouble(k.preTangentWidth) << ")";
-        }
-        bool hasPostTangent = (k.postTangentSlope != 0.0 ||
-                                k.postTangentWidth != 0.0);
-        bool hasInterp = (k.nextInterpolationMode != InterpolationMode::Held);
-        if (hasPostTangent || hasInterp) {
-            out << "; post";
-            if (hasInterp) out << " " << InterpolationModeName(k.nextInterpolationMode);
-            if (hasPostTangent) {
-                out << " (" << FormatDouble(k.postTangentSlope) << ", "
-                    << FormatDouble(k.postTangentWidth) << ")";
-            }
-        }
+        out << "; post " << InterpolationModeName(k.nextInterpolationMode);
+        if (k.nextInterpolationMode == InterpolationMode::Curve)
+            writeTangent(k.postTangentWidth, k.postTangentSlope, k.postAlgorithm);
+        if (k.customData && !k.customData->empty())
+            out << "; " << FormatDictionary(*k.customData, ki);
         out << ",\n";
+        previous = k.nextInterpolationMode;
     }
 
     out << indent << "}\n";
@@ -634,6 +652,7 @@ static bool IsStructuralField(const std::string& name) {
         || name == "spline"
         || name == "targetPaths" || name == "connectionPaths"
         || name == "primChildren" || name == "propertyChildren"
+        || name == "primOrder" || name == "propertyOrder"
         || name == "variantSetChildren" || name == "variantChildren";
 }
 
@@ -651,7 +670,11 @@ static void WriteMetadataBlock(std::ostringstream& out, const Spec& spec,
     out << " (\n";
     for (const auto& [name, val] : meta) {
         // Handle composition arcs
-        if (name == "references") {
+        if (name == "comment") {
+            out << indent << "    " << FormatValue(*val) << "\n";
+        } else if (name == "documentation") {
+            out << indent << "    doc = " << FormatValue(*val) << "\n";
+        } else if (name == "references") {
             if (auto* lop = val->Get<ListOp<Reference>>()) {
                 if (lop->IsExplicit()) {
                     out << indent << "    references = " << FormatListOpItems(lop->GetExplicitItems(), FormatReference) << "\n";
@@ -737,6 +760,8 @@ static void WriteMetadataBlock(std::ostringstream& out, const Spec& spec,
                 }
                 out << indent << "    ]\n";
             }
+        } else if (name == "symmetryFunction" && val->Get<Token>()) {
+            out << indent << "    symmetryFunction = " << val->Get<Token>()->GetString() << "\n";
         } else {
             // Generic scalar/string metadata
             out << indent << "    " << name << " = " << FormatValue(*val) << "\n";
@@ -749,17 +774,30 @@ static void WriteMetadataBlock(std::ostringstream& out, const Spec& spec,
 // Spec writers
 // ============================================================
 
-static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
+static void WriteOrder(std::ostringstream& out, const Spec& spec, const Token& field,
+                       const char* keyword, const std::string& indent) {
+    const auto* value = spec.GetField(field);
+    const auto* names = value ? value->Get<std::vector<String>>() : nullptr;
+    if (!names) return;
+    out << indent << "reorder " << keyword << " = [";
+    for (size_t i = 0; i < names->size(); ++i) {
+        if (i) out << ", ";
+        out << EscapeString((*names)[i]);
+    }
+    out << "]\n";
+}
+
+static void WritePrimByPath(UsdaOutput& out, const Layer& layer,
                             const Path& primPath, const std::string& primName,
                             const Spec& spec, const std::string& indent);
-static void WriteAttributeByName(std::ostringstream& out,
+static void WriteAttributeByName(UsdaOutput& out,
                                  const std::string& propName,
                                  const Spec& spec, const std::string& indent);
 static void WriteRelationshipByName(std::ostringstream& out,
                                     const std::string& propName,
                                     const Spec& spec, const std::string& indent);
 
-static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
+static void WritePrimByPath(UsdaOutput& out, const Layer& layer,
                             const Path& primPath, const std::string& primName,
                             const Spec& spec, const std::string& indent) {
     // Specifier keyword
@@ -788,6 +826,9 @@ static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
 
     out << "\n" << indent << "{\n";
     const std::string childIndent = indent + "    ";
+
+    WriteOrder(out, spec, FieldNames::primOrder, "nameChildren", childIndent);
+    WriteOrder(out, spec, FieldNames::propertyOrder, "properties", childIndent);
 
     // Properties from Layer index — O(1) lookup
     auto propNames = layer.GetPropertyNames(primPath);
@@ -854,7 +895,23 @@ static void WritePathListValue(std::ostringstream& out, const Value& field) {
     }
 }
 
-static void WriteAttributeByName(std::ostringstream& out,
+template <typename Prefix>
+static void WritePathEdits(std::ostringstream& out, const ListOp<Path>* op, Prefix prefix) {
+    if (!op || op->IsExplicit()) return;
+    auto write = [&](const char* keyword, const std::vector<Path>& items) {
+        if (items.empty()) return;
+        auto text = [](const Path& p) { return "<" + p.GetText() + ">"; };
+        prefix(keyword);
+        out << " = " << FormatListOpItems(items, text) << "\n";
+    };
+    write("delete", op->GetDeletedItems());
+    if (auto* edits = op->GetLegacyEdits()) write("add", edits->added);
+    write("prepend", op->GetPrependedItems());
+    write("append", op->GetAppendedItems());
+    if (auto* edits = op->GetLegacyEdits()) write("reorder", edits->ordered);
+}
+
+static void WriteAttributeByName(UsdaOutput& out,
                                  const std::string& propName,
                                  const Spec& spec, const std::string& indent) {
     // Type name
@@ -864,21 +921,8 @@ static void WriteAttributeByName(std::ostringstream& out,
         else if (auto* sv = tv->Get<String>()) typeName = *sv;
     }
 
-    // Variability prefix
-    const char* varPfx = "";
-    if (auto* vv = spec.GetField(FieldNames::variability)) {
-        if (auto* iv = vv->Get<Int>()) {
-            if (*iv == static_cast<Int>(Variability::Uniform)) varPfx = "uniform ";
-        }
-    }
-
-    // Custom prefix
-    const char* custPfx = "";
-    if (auto* cv = spec.GetField(FieldNames::custom)) {
-        if (auto* bv = cv->Get<Bool>()) {
-            if (*bv) custPfx = "custom ";
-        }
-    }
+    const char* varPfx = spec.GetVariability() == Variability::Uniform ? "uniform " : "";
+    const char* custPfx = spec.GetCustom() ? "custom " : "";
 
     // Collect attribute metadata (for metadata block)
     std::vector<std::pair<std::string, const Value*>> attrMeta;
@@ -894,36 +938,52 @@ static void WriteAttributeByName(std::ostringstream& out,
     const Value* splineField = spec.GetField(FieldNames::spline);
     const Value* connField = spec.GetField(FieldNames::connectionPaths);
 
-    auto writeAttributePrefix = [&]() {
-        out << indent << custPfx << varPfx;
-        if (!typeName.empty()) out << typeName << " ";
+    const auto* connOp = connField ? connField->Get<ListOp<Path>>() : nullptr;
+    const bool listEdits = connOp && !connOp->IsExplicit();
+    auto writeAttributePrefix = [&](const char* keyword = nullptr) {
+        out << indent;
+        if (keyword) out << keyword << " ";
+        else out << custPfx;
+        out << varPfx;
+        if (!typeName.empty()) {
+            out << typeName;
+            if (defField && defField->IsArray() &&
+                (typeName.size() < 2 || typeName.compare(typeName.size() - 2, 2, "[]") != 0))
+                out << "[]";
+            out << " ";
+        }
         out << propName;
     };
 
     auto writeConnection = [&]() {
         if (!connField) return;
+        if (listEdits) {
+            WritePathEdits(out, connOp, [&](const char* keyword) {
+                writeAttributePrefix(keyword);
+                out << ".connect";
+            });
+            return;
+        }
         writeAttributePrefix();
         out << ".connect = ";
         WritePathListValue(out, *connField);
         out << "\n";
     };
 
-    if (connField && !defField && !tsField && !splineField) {
-        writeConnection();
-        return;
+    // Metadata belongs on a declaration, never between the property
+    // name and a .timeSamples, .spline or .connect suffix.
+    if (defField || !attrMeta.empty() || (listEdits && spec.GetCustom()) ||
+        (!tsField && !splineField && !connField)) {
+        writeAttributePrefix();
+        if (defField) out << " = " << FormatValue(*defField);
+        if (!attrMeta.empty()) WriteMetadataBlock(out, spec, indent);
+        out << "\n";
     }
 
-    if (tsField && !defField) {
-        // Write timeSamples form
-        out << indent << custPfx << varPfx;
-        if (!typeName.empty()) out << typeName << " ";
-        out << propName;
-        if (!attrMeta.empty()) {
-            WriteMetadataBlock(out, spec, indent);
-        }
+    if (tsField) {
+        writeAttributePrefix();
         out << ".timeSamples = {\n";
         if (auto* dict = tsField->Get<Dictionary>()) {
-            // Sort by numeric time value
             std::vector<std::pair<double, const Value*>> sorted;
             for (const auto& [k, v] : *dict) {
                 try { sorted.push_back({std::stod(k), &v}); } catch (...) {}
@@ -934,86 +994,11 @@ static void WriteAttributeByName(std::ostringstream& out,
             }
         }
         out << indent << "}\n";
-        writeConnection();
-        return;
     }
 
-    // spline-only (no default, no timeSamples) — emit `type name.spline = {...}`
-    // directly. Parallel to the timeSamples-only path.
-    if (splineField && !defField && !tsField) {
-        out << indent << custPfx << varPfx;
-        if (!typeName.empty()) out << typeName << " ";
-        out << propName;
-        if (!attrMeta.empty()) {
-            WriteMetadataBlock(out, spec, indent);
-        }
+    if (splineField) {
+        writeAttributePrefix();
         out << ".spline = ";
-        if (auto* s = splineField->Get<Spline>()) {
-            WriteSplineBlock(out, *s, indent);
-        } else {
-            out << "{}\n";
-        }
-        writeConnection();
-        return;
-    }
-
-    // Default value (with optional timeSamples)
-    out << indent << custPfx << varPfx;
-    if (!typeName.empty()) {
-        // Arrays get [] suffix on type (unless typeName already has it)
-        bool hasArraySuffix = typeName.size() >= 2 &&
-            typeName[typeName.size()-2] == '[' && typeName[typeName.size()-1] == ']';
-        if (defField && defField->IsArray() && !hasArraySuffix)
-            out << typeName << "[] ";
-        else
-            out << typeName << " ";
-    }
-    out << propName;
-
-    if (defField && !defField->IsBlock()) {
-        out << " = " << FormatValue(*defField);
-    } else if (!defField) {
-        // No value — bare declaration
-    }
-
-    // Attribute metadata block
-    if (!attrMeta.empty()) {
-        WriteMetadataBlock(out, spec, indent);
-    }
-    out << "\n";
-
-    // Append timeSamples block if both default and samples exist
-    if (tsField && defField) {
-        out << indent;
-        if (!typeName.empty()) {
-            bool hasArraySuffix = typeName.size() >= 2 &&
-                typeName[typeName.size()-2] == '[' && typeName[typeName.size()-1] == ']';
-            if (defField->IsArray() && !hasArraySuffix)
-                out << typeName << "[] ";
-            else
-                out << typeName << " ";
-        }
-        out << propName << ".timeSamples = {\n";
-        if (auto* dict = tsField->Get<Dictionary>()) {
-            std::vector<std::pair<double, const Value*>> sorted;
-            for (const auto& [k, v] : *dict) {
-                try { sorted.push_back({std::stod(k), &v}); } catch (...) {}
-            }
-            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-            for (const auto& [t, v] : sorted) {
-                out << indent << "    " << FormatDouble(t) << ": " << FormatValue(*v) << ",\n";
-            }
-        }
-        out << indent << "}\n";
-    }
-
-    // Append spline block when authored alongside a default (or
-    // alongside timeSamples). Splines authored without a default or
-    // timeSamples are emitted through the spline-only path above.
-    if (splineField && (defField || tsField)) {
-        out << indent;
-        if (!typeName.empty()) out << typeName << " ";
-        out << propName << ".spline = ";
         if (auto* s = splineField->Get<Spline>()) {
             WriteSplineBlock(out, *s, indent);
         } else {
@@ -1027,39 +1012,15 @@ static void WriteAttributeByName(std::ostringstream& out,
 static void WriteRelationshipByName(std::ostringstream& out,
                                     const std::string& propName,
                                     const Spec& spec, const std::string& indent) {
-    out << indent << "rel " << propName;
+    out << indent;
+    if (spec.GetCustom()) out << "custom ";
+    out << "rel " << propName;
 
-    if (auto* tf = spec.GetField(FieldNames::targetPaths)) {
-        // Emit a path-typed listop. After the parser change targetPaths
-        // is stored as ListOp<Path>; a string-typed fallback is kept so
-        // any in-memory writer caller still constructing the legacy
-        // string variant continues to serialize correctly.
-        auto emit = [&](const auto& items) {
-            if (items.size() == 1) {
-                out << " = <" << items[0] << ">";
-            } else if (!items.empty()) {
-                out << " = [";
-                bool first = true;
-                for (const auto& t : items) {
-                    if (!first) out << ", ";
-                    out << "<" << t << ">";
-                    first = false;
-                }
-                out << "]";
-            }
-        };
-        if (auto* plop = tf->Get<ListOp<Path>>()) {
-            const auto& items = plop->IsExplicit() ? plop->GetExplicitItems()
-                                                    : plop->GetAppendedItems();
-            std::vector<std::string> texts;
-            texts.reserve(items.size());
-            for (const auto& p : items) texts.push_back(p.GetText());
-            emit(texts);
-        } else if (auto* lop = tf->Get<ListOp<std::string>>()) {
-            const auto& items = lop->IsExplicit() ? lop->GetExplicitItems()
-                                                   : lop->GetAppendedItems();
-            emit(items);
-        }
+    const auto* targets = spec.GetField(FieldNames::targetPaths);
+    const auto* op = targets ? targets->Get<ListOp<Path>>() : nullptr;
+    if (targets && (!op || op->IsExplicit())) {
+        out << " = ";
+        WritePathListValue(out, *targets);
     }
 
     // Relationship metadata
@@ -1069,6 +1030,9 @@ static void WriteRelationshipByName(std::ostringstream& out,
     }
     if (!meta.empty()) WriteMetadataBlock(out, spec, indent);
     out << "\n";
+    WritePathEdits(out, op, [&](const char* keyword) {
+        out << indent << keyword << " rel " << propName;
+    });
 }
 
 // ============================================================
@@ -1078,16 +1042,20 @@ static void WriteRelationshipByName(std::ostringstream& out,
 static void WriteLayerMetadata(std::ostringstream& out, const Spec& layerSpec) {
     bool hasAny = false;
     for (const auto& [name, val] : layerSpec.GetFields()) {
-        if (name != "subLayers") hasAny = true;
+        if (name != FieldNames::primOrder && name != FieldNames::primChildren)
+            hasAny = true;
     }
-    // subLayers counts too
-    if (layerSpec.GetField(FieldNames::subLayers)) hasAny = true;
 
     if (!hasAny) return;
 
     out << "(\n";
     for (const auto& [name, val] : layerSpec.GetFields()) {
-        if (name == "subLayers") {
+        if (name == FieldNames::primOrder || name == FieldNames::primChildren) continue;
+        if (name == FieldNames::comment) {
+            out << "    " << FormatValue(val) << "\n";
+        } else if (name == FieldNames::documentation) {
+            out << "    doc = " << FormatValue(val) << "\n";
+        } else if (name == "subLayers") {
             if (auto* slp = val.Get<SubLayerPaths>()) {
                 out << "    subLayers = [\n";
                 for (size_t i = 0; i < slp->paths.size(); ++i) {
@@ -1118,11 +1086,14 @@ static void WriteLayerMetadata(std::ostringstream& out, const Spec& layerSpec) {
 // ============================================================
 
 std::string WriteUsda(const Layer& layer) {
-    std::ostringstream out;
-    out << "#usda 1.0\n";
+    UsdaOutput out;
+    out << "#usda 1.";
+    const auto minorPos = out.tellp();
+    out << "0\n";
 
     // Layer metadata
     WriteLayerMetadata(out, layer.GetLayerSpec());
+    WriteOrder(out, layer.GetLayerSpec(), FieldNames::primOrder, "rootPrims", "");
     out << "\n";
 
     // Write root-level prims using Layer's child index
@@ -1136,6 +1107,10 @@ std::string WriteUsda(const Layer& layer) {
         }
     }
 
+    if (out.minor) {
+        out.seekp(minorPos);
+        out << out.minor;
+    }
     return out.str();
 }
 

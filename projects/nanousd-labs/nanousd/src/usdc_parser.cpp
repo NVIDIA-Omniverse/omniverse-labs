@@ -10,6 +10,7 @@
 #include "lz4_decode.h"
 #include "mmap_handle.h"
 #include "path_pool.h"
+#include "time_sample_key.h"
 
 #include <algorithm>
 #include <cassert>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -81,7 +83,8 @@ public:
     size_t Pos() const { return pos_; }
     size_t Size() const { return size_; }
     void Seek(size_t pos) { pos_ = pos; }
-    bool CanRead(size_t n) const { return pos_ + n <= size_; }
+    size_t Remaining() const { return pos_ < size_ ? size_ - pos_ : 0; }
+    bool CanRead(size_t n) const { return pos_ <= size_ && n <= size_ - pos_; }
     const uint8_t* Data() const { return data_; }
 
     // Read raw bytes
@@ -110,7 +113,7 @@ public:
     template <typename T>
     T ReadAt(size_t offset) {
         T val{};
-        if (offset + sizeof(T) <= size_) {
+        if (offset <= size_ && sizeof(T) <= size_ - offset) {
             std::memcpy(&val, data_ + offset, sizeof(T));
         }
         return val;
@@ -359,7 +362,7 @@ enum class CrateTypeId : uint8_t {
     UnregisteredValue = 53, UnregisteredValueListOp = 54,
     PayloadListOp = 55,
     TimeCode = 56, PathExpression = 57,
-    Relocates = 58, Splines = 59,
+    Relocates = 58, Splines = 59, AnimationBlock = 60, Duration = 61,
 };
 
 // ============================================================
@@ -375,6 +378,15 @@ struct ValueRep {
     bool IsArray() const { return (GetFlags() & 0x80) != 0; }
     bool IsInlined() const { return (GetFlags() & 0x40) != 0; }
     bool IsCompressed() const { return (GetFlags() & 0x20) != 0; }
+
+    // Composing these operations as ordinary arrays or empty defaults
+    // would change the result on save. Check before deferring any fields.
+    void CheckSupported() const {
+        if (GetFlags() & 0x10)
+            throw std::runtime_error("Unsupported USDC array edit. Flatten the layer with OpenUSD.");
+        if (GetType() == CrateTypeId::AnimationBlock)
+            throw std::runtime_error("Unsupported USDC AnimationBlock. Flatten the layer with OpenUSD.");
+    }
 };
 
 // ============================================================
@@ -440,6 +452,7 @@ TypeId CrateTypeIdToTypeId(CrateTypeId ct) {
         case CrateTypeId::Half4:    return TypeId::Half4;
         case CrateTypeId::Int4:     return TypeId::Int4;
         case CrateTypeId::TimeCode: return TypeId::TimeCode;
+        case CrateTypeId::Duration: return TypeId::Duration;
         default: return TypeId::Unknown;
     }
 }
@@ -461,7 +474,7 @@ bool IsLazyEligibleArray(CrateTypeId ct) {
         case CrateTypeId::Half2: case CrateTypeId::Half3: case CrateTypeId::Half4:
         case CrateTypeId::Matrix2d: case CrateTypeId::Matrix3d: case CrateTypeId::Matrix4d:
         case CrateTypeId::Quatd: case CrateTypeId::Quatf: case CrateTypeId::Quath:
-        case CrateTypeId::TimeCode:
+        case CrateTypeId::TimeCode: case CrateTypeId::Duration:
             return true;
         default:
             return false;
@@ -576,6 +589,7 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
     // Uncompressed read for all POD types
     switch (type) {
         case CrateTypeId::Bool: {
+            if (n > reader.Remaining()) { outSize = 0; return; }
             std::vector<Bool> arr(n);
             for (size_t i = 0; i < n; ++i) {
                 uint8_t b = 0; reader.ReadBytes(&b, 1);
@@ -584,6 +598,7 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
             outData = std::move(arr); return;
         }
         #define LAZY_POD(CT, T) case CrateTypeId::CT: { \
+            if (n > reader.Remaining() / sizeof(T)) { outSize = 0; return; } \
             std::vector<T> arr(static_cast<size_t>(n)); \
             reader.ReadBytes(arr.data(), static_cast<size_t>(n) * sizeof(T)); \
             outData = std::move(arr); return; }
@@ -613,11 +628,8 @@ void LazyDecodePodArray(const uint8_t* data, size_t dataSize,
         LAZY_POD(Quatd, GfQuatd)
         LAZY_POD(Quatf, GfQuatf)
         LAZY_POD(Quath, GfQuath)
-        case CrateTypeId::TimeCode: {
-            std::vector<Double> arr(static_cast<size_t>(n));
-            reader.ReadBytes(arr.data(), static_cast<size_t>(n) * sizeof(Double));
-            outData = std::move(arr); return;
-        }
+        LAZY_POD(TimeCode, Double)
+        LAZY_POD(Duration, Double)
         #undef LAZY_POD
         default: break;
     }
@@ -824,10 +836,9 @@ private:
         // Skip 5 unused bytes
         reader_.Seek(reader_.Pos() + 5);
 
-        // AOUSD Core v1.0.1 specifies Crate 0.8.0 through 0.12.0.
-        // Reader support for 0.7.x is retained as internal legacy
-        // compatibility; the writer still emits only 0.8.0 or newer.
-        if (versionMajor_ != 0 || versionMinor_ < 7 || versionMinor_ > 12)
+        // The original 0.8–0.12 encodings remain readable, along with
+        // legacy 0.7 and the newer OpenUSD spline encodings through 0.16.
+        if (versionMajor_ != 0 || versionMinor_ < 7 || versionMinor_ > 16)
             throw std::runtime_error("Unsupported crate version " +
                 std::to_string(versionMajor_) + "." +
                 std::to_string(versionMinor_) + "." +
@@ -837,7 +848,8 @@ private:
     // --- Bootstrap ---
     void ReadBootstrap() {
         tocOffset_ = reader_.ReadU64();
-        reader_.Seek(reader_.Pos() + 8);  // skip reserved
+        // ReadTableOfContents seeks to this offset, so older files with
+        // shorter reserved space remain readable.
     }
 
     // --- Table of Contents ---
@@ -940,6 +952,7 @@ private:
         fieldValueReps_.resize(static_cast<size_t>(numFields));
         for (size_t i = 0; i < fieldValueReps_.size(); ++i) {
             std::memcpy(&fieldValueReps_[i].data, decompressed.data() + i * 8, 8);
+            fieldValueReps_[i].CheckSupported();
         }
 
         reader_.Seek(reader_.Pos() + static_cast<size_t>(valueDataSize));
@@ -1161,7 +1174,19 @@ private:
         return Path();
     }
 
+    // A representation may refer to another representation. Bound the
+    // recursion even if a damaged file contains an offset cycle.
+    unsigned valueDepth_ = 0;
+
     Value DecodeValue(const ValueRep& rep) {
+        rep.CheckSupported();
+        if (valueDepth_ >= 128)
+            throw std::runtime_error("USDC value nesting too deep");
+        struct Guard {
+            unsigned& depth;
+            ~Guard() { --depth; }
+        } guard{valueDepth_};
+        ++valueDepth_;
         CrateTypeId type = rep.GetType();
         bool isArray = rep.IsArray();
         bool isInlined = rep.IsInlined();
@@ -1217,7 +1242,7 @@ private:
             case CrateTypeId::Token:
                 return Value(Token(GetToken(lo)));
             case CrateTypeId::Asset:
-                return Value(GetToken(lo));
+                return Value(Value::AssetTag{}, GetToken(lo));
             case CrateTypeId::Specifier: {
                 // Store as specifier enum value
                 switch (lo) {
@@ -1242,8 +1267,12 @@ private:
             }
             case CrateTypeId::PathExpression:
                 return Value(GetToken(lo));  // Same as asset path
-            case CrateTypeId::Half2:
-                return DecodeInlinedVec<Half, 2>(payload);
+            case CrateTypeId::Half2: {
+                GfVec2h v;
+                v[0].bits = static_cast<uint16_t>(lo);
+                v[1].bits = static_cast<uint16_t>(lo >> 16);
+                return Value(v);
+            }
             case CrateTypeId::Half3:
                 return DecodeInlinedVec<Half, 3>(payload);
             case CrateTypeId::Half4:
@@ -1343,9 +1372,10 @@ private:
             case CrateTypeId::Float: return Value(reader_.ReadF32());
             case CrateTypeId::Double: return Value(reader_.ReadF64());
             case CrateTypeId::TimeCode: return Value(reader_.ReadF64(), nullptr);
+            case CrateTypeId::Duration: return Value(Value::DurationTag{}, reader_.ReadF64());
             case CrateTypeId::String: return Value(GetString(reader_.ReadU32()));
             case CrateTypeId::Token: return Value(Token(GetToken(reader_.ReadU32())));
-            case CrateTypeId::Asset: return Value(GetString(reader_.ReadU32()));
+            case CrateTypeId::Asset: return Value(Value::AssetTag{}, GetString(reader_.ReadU32()));
 
             // Vec types
             case CrateTypeId::Half2: return ReadVec<Half, 2>();
@@ -1428,12 +1458,14 @@ private:
         }
     }
 
-    // Spline byte-stream helpers for Crate v0.12.0.
+    // Spline byte streams start at Crate v0.12.0.
     enum class SplineCrateDataType : uint8_t {
         Unspecified = 0,
         Double = 1,
         Float = 2,
         Half = 3,
+        TimeCode = 4,
+        Duration = 5,
     };
 
     static void RequireSplineBytes(const BinaryReader& reader, size_t n) {
@@ -1498,28 +1530,26 @@ private:
     }
 
     Value ReadSpline() {
-        uint64_t byteCount = reader_.ReadU64();
-        if (byteCount > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
-            throw std::runtime_error("USDC spline data too large");
-        }
-        std::vector<uint8_t> bytes(static_cast<size_t>(byteCount));
-        if (!bytes.empty() && !reader_.ReadBytes(bytes.data(), bytes.size())) {
+        RequireSplineBytes(reader_, 8);
+        const uint64_t byteCount = reader_.ReadU64();
+        if (byteCount > reader_.Remaining())
             throw std::runtime_error("USDC spline data truncated");
-        }
-
+        BinaryReader splineReader(reader_.Data() + reader_.Pos(), static_cast<size_t>(byteCount));
+        reader_.Seek(reader_.Pos() + static_cast<size_t>(byteCount));
         Spline s;
-        BinaryReader splineReader(bytes.data(), bytes.size());
         RequireSplineBytes(splineReader, 2);
 
         const uint8_t firstFlags = splineReader.ReadU8();
         const uint8_t splineVersion = firstFlags & 0x0F;
-        if (splineVersion != 1) {
+        if (splineVersion < 1 || splineVersion > 4) {
             throw std::runtime_error("Unsupported USDC spline version " +
                                      std::to_string(splineVersion));
         }
 
-        SplineCrateDataType dataType =
-            static_cast<SplineCrateDataType>((firstFlags & 0x30) >> 4);
+        const uint8_t type = (firstFlags >> 4) & (splineVersion > 2 ? 7 : 3);
+        if (type > 5 || (type == 5 && splineVersion < 4))
+            throw std::runtime_error("Unsupported USDC spline scalar type");
+        auto dataType = static_cast<SplineCrateDataType>(type);
         s.curveType = DecodeSplineCurveType((firstFlags & 0x80) != 0);
 
         const uint8_t secondFlags = splineReader.ReadU8();
@@ -1528,6 +1558,18 @@ private:
         s.postExtrapolationMode =
             DecodeSplineExtrapolation((secondFlags >> 3) & 0x07);
         const bool hasLoop = (secondFlags & 0x40) != 0;
+        if (splineVersion > 2) {
+            RequireSplineBytes(splineReader, 1);
+            const uint8_t mask = splineReader.ReadU8();
+            if (mask & 1) {
+                RequireSplineBytes(splineReader, 8);
+                s.preLoopBoundary = splineReader.ReadF64();
+            }
+            if (mask & 2) {
+                RequireSplineBytes(splineReader, 8);
+                s.postLoopBoundary = splineReader.ReadF64();
+            }
+        }
 
         if (s.preExtrapolationMode == ExtrapolationMode::Sloped) {
             RequireSplineBytes(splineReader, 8);
@@ -1560,6 +1602,10 @@ private:
             }
             RequireSplineBytes(splineReader, 4);
             uint32_t knotCount = splineReader.ReadU32();
+            const size_t knotBytes = 1 + 8 + 3 * SplineTypedValueSize(dataType) +
+                (s.curveType == CurveType::Hermite ? 0 : 16) + (splineVersion > 1 ? 1 : 0);
+            if (knotCount > (splineReader.Size() - splineReader.Pos()) / knotBytes)
+                throw std::runtime_error("Truncated USDC spline knots");
             s.knots.reserve(knotCount);
             for (uint32_t i = 0; i < knotCount; ++i) {
                 RequireSplineBytes(splineReader, 1 + 8);
@@ -1567,31 +1613,47 @@ private:
                 const bool dualValued = (knotFlags & 0x01) != 0;
                 const auto interpolation = DecodeSplineInterpolation(
                     static_cast<uint8_t>((knotFlags & 0x06) >> 1));
-                const CurveType knotCurveType =
-                    DecodeSplineCurveType((knotFlags & 0x08) != 0);
-
                 SplineKnot k;
+                k.dualValued = dualValued;
                 k.nextInterpolationMode = interpolation;
                 k.time = splineReader.ReadF64();
+                if (!std::isfinite(k.time) || (i && k.time <= s.knots.back().time))
+                    throw std::runtime_error("Invalid USDC spline knot order");
                 k.value = ReadSplineTypedValue(splineReader, dataType);
                 k.preValue = dualValued
                     ? ReadSplineTypedValue(splineReader, dataType)
                     : k.value;
-                if (knotCurveType != CurveType::Hermite) {
+                if (s.curveType != CurveType::Hermite) {
                     RequireSplineBytes(splineReader, 16);
                     k.preTangentWidth = splineReader.ReadF64();
                     k.postTangentWidth = splineReader.ReadF64();
                 }
                 k.preTangentSlope = ReadSplineTypedValue(splineReader, dataType);
                 k.postTangentSlope = ReadSplineTypedValue(splineReader, dataType);
-                s.knots.push_back(k);
+                if (splineVersion > 1) {
+                    RequireSplineBytes(splineReader, 1);
+                    const auto tag = splineReader.ReadU8();
+                    if ((tag & 0x0f) > 2 || (tag >> 4) > 2)
+                        throw std::runtime_error("Unsupported USDC spline tangent algorithm");
+                    k.preAlgorithm = static_cast<TangentAlgorithm>(tag & 0x0f);
+                    k.postAlgorithm = static_cast<TangentAlgorithm>(tag >> 4);
+                }
+                s.knots.push_back(std::move(k));
             }
         }
 
-        uint64_t customDataCount = reader_.ReadU64();
+        RequireSplineBytes(reader_, 8);
+        const uint64_t customDataCount = reader_.ReadU64();
+        if (customDataCount > s.knots.size())
+            throw std::runtime_error("Invalid USDC spline custom data count");
         for (uint64_t i = 0; i < customDataCount; ++i) {
-            (void)reader_.ReadF64();
-            (void)ReadDictionary();
+            RequireSplineBytes(reader_, 16);
+            const double t = reader_.ReadF64();
+            auto knot = std::lower_bound(s.knots.begin(), s.knots.end(), t,
+                [](const SplineKnot& k, double time) { return k.time < time; });
+            if (knot == s.knots.end() || knot->time != t || knot->customData)
+                throw std::runtime_error("Invalid USDC spline custom data time");
+            knot->customData = std::make_shared<Dictionary>(ReadDictionary());
         }
 
         return Value(std::move(s));
@@ -1635,74 +1697,71 @@ private:
         return Value(m);
     }
 
+    // Crate offsets are measured from the start of the offset field.
+    // Both dictionaries and samples jump forward to an eight-byte word.
+    void SeekToValue() {
+        const size_t start = reader_.Pos();
+        const size_t remaining = reader_.Remaining();
+        const int64_t jump = reader_.ReadI64();
+        if (remaining < 16 || jump < 8 || static_cast<uint64_t>(jump) > remaining - 8)
+            throw std::runtime_error("Invalid USDC value offset");
+        reader_.Seek(start + static_cast<size_t>(jump));
+    }
+
     Dictionary ReadDictionary() {
         Dictionary dict;
-        uint64_t numElements = reader_.ReadU64();
-        for (uint64_t i = 0; i < numElements; ++i) {
-            uint32_t keyIdx = reader_.ReadU32();
-            int64_t valueOffset = reader_.ReadI64();
-            std::string key = GetToken(keyIdx);
-
-            // Value is at current position + valueOffset
-            size_t valuePos = reader_.Pos() - 8 + static_cast<size_t>(valueOffset);
-            size_t saved = reader_.Pos();
-            reader_.Seek(valuePos);
+        uint64_t count;
+        if (!reader_.Read(&count) || count > reader_.Remaining() / 20)
+            throw std::runtime_error("USDC dictionary truncated");
+        const auto& strings = stateRef_ ? stateRef_->stringIndices : stringIndices_;
+        // Earlier NanoUSD files wrote token indices in a separate key
+        // table. Only use that layout when the first index cannot be a string.
+        const bool legacy = count && reader_.ReadAt<uint32_t>(reader_.Pos()) >= strings.size();
+        for (uint64_t i = 0; i < count; ++i) {
+            uint32_t key;
+            if (!reader_.Read(&key) || (!legacy && key >= strings.size()))
+                throw std::runtime_error("Invalid USDC dictionary key");
+            size_t nextKey = reader_.Pos() + 8;
+            SeekToValue();
             ValueRep rep;
             reader_.Read(&rep.data);
-            Value val = DecodeValue(rep);
-            reader_.Seek(saved);
-
-            dict[key] = std::move(val);
+            if (legacy) {
+                // The old writer collected values in a separate buffer.
+                // It rebased top-level fields, but not the representations
+                // inside a dictionary. Its value area began at byte 32.
+                constexpr size_t oldValueBase = 32;
+                if (!rep.IsInlined() && !(rep.IsArray() && rep.GetPayload() == 0)) {
+                    if (reader_.Size() <= oldValueBase ||
+                        rep.GetPayload() >= reader_.Size() - oldValueBase)
+                        throw std::runtime_error("Invalid legacy USDC value offset");
+                    rep.data += oldValueBase;
+                }
+                reader_.Seek(nextKey);
+            }
+            dict[legacy ? GetToken(key) : GetString(key)] = DecodeValue(rep);
         }
         return dict;
     }
 
     Value ReadTimeSamples() {
-        // Offset to timecodes
-        int64_t timecodesOffset = reader_.ReadI64();
-        size_t timecodesPos = reader_.Pos() - 8 + static_cast<size_t>(timecodesOffset);
-
-        size_t savedPos = reader_.Pos();
-
-        // Read timecodes (DoubleVector)
-        reader_.Seek(timecodesPos);
+        SeekToValue();
         ValueRep timecodesRep;
         reader_.Read(&timecodesRep.data);
-        Value timecodesVal = DecodeValue(timecodesRep);
+        Value timecodes = DecodeValue(timecodesRep);
+        const auto* times = timecodes.Get<std::vector<double>>();
 
-        // After the timecodes ValueRep, read the offset to values
-        int64_t valuesOffset = reader_.ReadI64();
-        size_t valuesPos = reader_.Pos() - 8 + static_cast<size_t>(valuesOffset);
+        SeekToValue();
+        const uint64_t count = reader_.ReadU64();
+        if (!times || count != times->size() || count > reader_.Remaining() / 8)
+            throw std::runtime_error("Invalid USDC time sample count");
 
-        // Get the timecodes
-        std::vector<double> times;
-        if (auto* dv = timecodesVal.Get<std::vector<double>>()) {
-            times = *dv;
+        Dictionary samples;
+        for (double time : *times) {
+            ValueRep rep;
+            reader_.Read(&rep.data);
+            samples[TimeSampleKey(time)] = DecodeValue(rep);
         }
-
-        // Read values
-        reader_.Seek(valuesPos);
-        uint64_t numValues = reader_.ReadU64();
-
-        Dictionary tsDict;
-        for (uint64_t i = 0; i < numValues && i < times.size(); ++i) {
-            ValueRep valRep;
-            reader_.Read(&valRep.data);
-            Value val = DecodeValue(valRep);
-
-            // Format time key
-            double t = times[i];
-            std::string key;
-            if (t == static_cast<int64_t>(t)) {
-                key = std::to_string(static_cast<int64_t>(t));
-            } else {
-                key = std::to_string(t);
-            }
-            tsDict[key] = std::move(val);
-        }
-
-        reader_.Seek(savedPos);
-        return Value(std::move(tsDict));
+        return Value(std::move(samples));
     }
 
     // --- ListOp readers ---
@@ -1807,11 +1866,14 @@ private:
         bool makeExplicit = (header & 0x01) != 0;
 
         if (addExplicit) { auto items = ReadListOpItems(readPath); listOp.SetExplicitItems(std::move(items)); }
-        if (addItems) { ReadListOpItems(readPath); }
+        ListOp<Path>::LegacyEdits edits;
+        if (addItems) edits.added = ReadListOpItems(readPath);
         if (prependItems) { auto items = ReadListOpItems(readPath); if (!addExplicit) listOp.SetPrependedItems(std::move(items)); }
         if (appendItems) { auto items = ReadListOpItems(readPath); if (!addExplicit) listOp.SetAppendedItems(std::move(items)); }
         if (header & 0x08) { auto items = ReadListOpItems(readPath); if (!addExplicit) listOp.SetDeletedItems(std::move(items)); }
-        if (header & 0x10) { ReadListOpItems(readPath); }
+        if (header & 0x10) edits.ordered = ReadListOpItems(readPath);
+        if (!addExplicit && (!edits.added.empty() || !edits.ordered.empty()))
+            listOp.SetLegacyEdits(std::move(edits));
 
         if (makeExplicit && !addExplicit) { listOp.SetExplicitItems({}); }
         return Value(std::move(listOp));
@@ -1922,7 +1984,9 @@ private:
     }
 
     Value ReadTokenVector() {
-        uint64_t count = reader_.ReadU64();
+        uint64_t count;
+        if (!reader_.Read(&count) || count > reader_.Remaining() / sizeof(uint32_t))
+            throw std::runtime_error("USDC token vector truncated");
         std::vector<std::string> tokens;
         for (uint64_t i = 0; i < count; ++i) {
             tokens.push_back(GetToken(reader_.ReadU32()));
@@ -1931,7 +1995,9 @@ private:
     }
 
     Value ReadDoubleVector() {
-        uint64_t count = reader_.ReadU64();
+        uint64_t count;
+        if (!reader_.Read(&count) || count > reader_.Remaining() / sizeof(double))
+            throw std::runtime_error("USDC double vector truncated");
         std::vector<double> values(static_cast<size_t>(count));
         for (size_t i = 0; i < values.size(); ++i) {
             values[i] = reader_.ReadF64();
@@ -2030,6 +2096,8 @@ private:
             case CrateTypeId::Half: return Value(Value::ArrayTag{}, TypeId::Half, std::vector<Half>{});
             case CrateTypeId::Float: return Value(Value::ArrayTag{}, TypeId::Float, std::vector<Float>{});
             case CrateTypeId::Double: return Value(Value::ArrayTag{}, TypeId::Double, std::vector<Double>{});
+            case CrateTypeId::TimeCode: return Value(Value::ArrayTag{}, TypeId::TimeCode, std::vector<TimeCode>{});
+            case CrateTypeId::Duration: return Value(Value::ArrayTag{}, TypeId::Duration, std::vector<Double>{});
             case CrateTypeId::String: return Value(Value::ArrayTag{}, TypeId::String, std::vector<String>{});
             case CrateTypeId::Token: return Value(Value::ArrayTag{}, TypeId::Token, std::vector<String>{});
             case CrateTypeId::Asset: return Value(Value::ArrayTag{}, TypeId::Asset, std::vector<String>{});
@@ -2057,6 +2125,8 @@ private:
 
     template <typename T, TypeId TID>
     Value ReadUncompressedPodArray(size_t n) {
+        if (n > reader_.Remaining() / sizeof(T))
+            throw std::runtime_error("USDC array truncated");
         std::vector<T> arr(n);
         reader_.ReadBytes(arr.data(), n * sizeof(T));
         return Value(Value::ArrayTag{}, TID, std::move(arr));
@@ -2074,6 +2144,10 @@ private:
     }
 
     Value DecodeUncompressedArray(CrateTypeId type, size_t n) {
+        if (n > reader_.Remaining()) throw std::runtime_error("USDC array truncated");
+        if ((type == CrateTypeId::String || type == CrateTypeId::Token ||
+             type == CrateTypeId::Asset) && n > reader_.Remaining() / sizeof(uint32_t))
+            throw std::runtime_error("USDC array indices truncated");
         switch (type) {
             case CrateTypeId::Bool: return ReadUncompressedBoolArray(n);
             case CrateTypeId::UChar: return ReadUncompressedPodArray<UChar, TypeId::UChar>(n);
@@ -2118,6 +2192,7 @@ private:
             case CrateTypeId::Quatf: return ReadUncompressedPodArray<GfQuatf, TypeId::Quatf>(n);
             case CrateTypeId::Quath: return ReadUncompressedPodArray<GfQuath, TypeId::Quath>(n);
             case CrateTypeId::TimeCode: return ReadUncompressedPodArray<Double, TypeId::TimeCode>(n);
+            case CrateTypeId::Duration: return ReadUncompressedPodArray<Double, TypeId::Duration>(n);
             default: return Value();
         }
     }
@@ -2213,6 +2288,39 @@ private:
     // Build Layer from decoded data
     // ============================================================
 
+    // PATHS includes targets and connection paths and need not preserve
+    // sibling order. Follow primChildren when present, keeping any extra
+    // paths after the authored children. Keep names and cached paths paired.
+    static void OrderPrimChildren(const Spec& spec, std::vector<Token>& names,
+                                  std::vector<Path>& paths) {
+        const auto* value = spec.GetField(FieldNames::primChildren);
+        const auto* order = value ? value->Get<std::vector<std::string>>() : nullptr;
+        if (!order || order->empty()) return;
+
+        if (order->size() <= names.size() &&
+            std::equal(order->begin(), order->end(), names.begin(),
+                       [](const std::string& s, Token t) { return s == t.GetString(); }))
+            return;
+        std::unordered_map<Token, size_t, Token::Hash> positions;
+        positions.reserve(names.size());
+        for (size_t i = 0; i < names.size(); ++i) positions.emplace(names[i], i);
+
+        size_t next = 0;
+        for (const auto& name : *order) {
+            auto pos = positions.find(Token(name));
+            if (pos == positions.end() || pos->second < next) continue;
+            const size_t i = pos->second;
+            if (i == next) {
+                ++next;
+                continue;
+            }
+            std::swap(names[next], names[i]);
+            std::swap(paths[next], paths[i]);
+            positions.at(names[i]) = i;
+            pos->second = next++;
+        }
+    }
+
     void BuildLayer() {
         // The Layer's decode backing — owned by the Layer below,
         // referenced by every deferred Spec via raw pointer. Built
@@ -2275,14 +2383,6 @@ private:
             }
         }
 
-        // Inject pre-built indices from ReconstructPaths (avoids per-spec AddToIndex)
-        store->SetIndices(std::move(prebuiltPrimChildren_),
-                          std::move(prebuiltPrimChildPaths_),
-                          std::move(prebuiltPrimProperties_));
-        layer_ = Layer(std::move(store));
-        // Restore the layer spec (Layer constructor creates a fresh one)
-        layer_.GetLayerSpec() = std::move(layerSpec);
-
         // Now that the per-spec loop is done with its direct reads,
         // move the section vectors into the backing state so the
         // backing's DecodeField/DecodeAllFields can use them.
@@ -2295,11 +2395,19 @@ private:
             state->flatFieldSetIndices = std::move(flatFieldSetIndices_);
             state->paths = std::move(paths_);
             state->versionMinor = versionMinor_;
-            // Hand the populated backing to the Layer; Specs already
-            // hold raw pointers to it.
-            layer_.SetDecodeBacking(state);
         }
 
+        for (auto& [parent, names] : prebuiltPrimChildren_) {
+            if (names.size() < 2) continue;
+            const Spec* spec = parent.IsAbsoluteRoot() ? &layerSpec : store->GetSpec(parent);
+            if (spec) OrderPrimChildren(*spec, names, prebuiltPrimChildPaths_.at(parent));
+        }
+        store->SetIndices(std::move(prebuiltPrimChildren_),
+                          std::move(prebuiltPrimChildPaths_),
+                          std::move(prebuiltPrimProperties_));
+        layer_ = Layer(std::move(store));
+        layer_.GetLayerSpec() = std::move(layerSpec);
+        if (state) layer_.SetDecodeBacking(state);
         PostProcessSubLayers();
     }
 
@@ -2317,13 +2425,6 @@ public:
                     case 1: spec.SetSpecifier(Specifier::Over); break;
                     case 2: spec.SetSpecifier(Specifier::Class); break;
                 }
-            }
-            return;
-        }
-        if (fieldTok == FieldNames::variability) {
-            if (auto* intVal = val.Get<Int>()) {
-                spec.SetField(fieldTok, *intVal == 1 ?
-                    Value(String("uniform")) : Value(String("varying")));
             }
             return;
         }
@@ -2355,6 +2456,13 @@ public:
         static const Token kUsdcDefault("default");
         if (fieldTok == kUsdcDefault) {
             spec.SetField(FieldNames::defaultValue, std::move(val));
+            return;
+        }
+        // The crate calls the property index "properties". Keep nanoUSD's
+        // field name in memory, including when reading older nanoUSD files.
+        static const Token kUsdcProperties("properties");
+        if (fieldTok == kUsdcProperties) {
+            spec.SetField(FieldNames::propertyChildren, std::move(val));
             return;
         }
         static const Token kUsdcRelocates("relocates");
@@ -2479,7 +2587,13 @@ Value DecodeFieldByIdx(const UsdcReaderState* state, uint32_t fieldIdx) {
         return Value::MakeLazy(tid, true, std::move(thunk));
     }
     UsdcReader tempReader(state);
-    return tempReader.DecodeFieldValue(valRep);
+    try {
+        return tempReader.DecodeFieldValue(valRep);
+    } catch (const std::runtime_error&) {
+        // Lazy fields are decoded after Parse has returned. Treat a
+        // damaged field as unavailable instead of throwing through C.
+        return Value();
+    }
 }
 
 } // anonymous
@@ -2493,9 +2607,11 @@ Value UsdcReaderState::DecodeField(uint32_t fieldsetIdx,
         fieldName == FieldNames::defaultValue
             ? kUsdcDefault.GetString() : fieldName.GetString();
     static const Token kUsdcRelocates("relocates");
+    static const Token kUsdcProperties("properties");
     const std::string& alternateName =
-        fieldName == FieldNames::layerRelocates
-            ? kUsdcRelocates.GetString() : wantedName;
+        fieldName == FieldNames::layerRelocates ? kUsdcRelocates.GetString() :
+        fieldName == FieldNames::propertyChildren ? kUsdcProperties.GetString() :
+        wantedName;
 
     for (size_t fi = fieldsetIdx; fi < flatFieldSetIndices.size(); ++fi) {
         uint32_t fieldIdx = flatFieldSetIndices[fi];
@@ -2506,18 +2622,7 @@ Value UsdcReaderState::DecodeField(uint32_t fieldsetIdx,
         if (tokens[tokIdx] != wantedName && tokens[tokIdx] != alternateName)
             continue;
 
-        Value val = DecodeFieldByIdx(this, fieldIdx);
-        // Apply per-field transforms that the old eager-path
-        // ApplyField did (variability Int → "uniform"/"varying"
-        // string is the one that matters for legacy callers; other
-        // transforms are no-ops once the value is in fields_).
-        if (fieldName == FieldNames::variability) {
-            if (auto* iv = val.Get<Int>()) {
-                return *iv == 1 ? Value(String("uniform"))
-                                : Value(String("varying"));
-            }
-        }
-        return val;
+        return DecodeFieldByIdx(this, fieldIdx);
     }
     return Value();
 }

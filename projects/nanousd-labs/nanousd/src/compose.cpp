@@ -4,6 +4,7 @@
 #include "nanousd/compose.h"
 #include "nanousd/usd_parser.h"
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
 #include "path_pool.h"   // for GetCachedPathElements (internal, no-copy element access)
 #include "uri.h"
 
@@ -565,6 +566,34 @@ PrimIndex& CompositionGraph::EnsurePrimIndex(const Path& path) {
     return primIndices[path];
 }
 
+Spec* CompositionGraph::EnsureRootPrim(const Path& path) {
+    if (layers.empty() || !path.IsPrimPath() || path.IsAbsoluteRoot())
+        return nullptr;
+    Layer& root = GetRootLayer();
+    if (auto* spec = root.GetSpec(path))
+        return spec->GetType() == SpecType::Prim ? spec : nullptr;
+
+    // A referenced or sublayer prim can have no spec at all in the root.
+    // Extend the existing stacks in place so handles see the new opinion
+    // immediately. The children are already in the composed child index.
+    std::vector<Path> missing;
+    for (Path p = path; !p.IsAbsoluteRoot() && !root.GetPrimSpec(p); p = p.GetParentPath()) {
+        if (p.IsEmpty() || !GetPrimIndex(p))
+            return nullptr;
+        missing.push_back(p);
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        Spec over(SpecType::Prim);
+        over.SetSpecifier(Specifier::Over);
+        root.SetSpec(*it, std::move(over));
+        OpinionEntry local;
+        local.sourcePath = *it;
+        auto& entries = EnsurePrimIndex(*it).entries;
+        entries.insert(entries.begin(), std::move(local));
+    }
+    return root.GetSpec(path);
+}
+
 void CompositionGraph::SetPrimIndex(const Path& path, PrimIndex pi) {
     primIndices[path] = std::move(pi);
 }
@@ -708,7 +737,8 @@ void AppendChildIndexPairsFromOpinionSources(
         const Path& targetParent,
         const PrimIndex& primIndex,
         PathMap<std::vector<ChildIndexPair>>& pairsByParent) {
-    for (const auto& entry : primIndex.entries) {
+    for (auto it = primIndex.entries.rbegin(); it != primIndex.entries.rend(); ++it) {
+        const auto& entry = *it;
         Path sourceParent = OpinionSourcePath(entry, targetParent);
         if (sourceParent.IsEmpty()) continue;
 
@@ -770,10 +800,18 @@ void CompositionGraph::BuildChildIndex() {
     PathMap<std::vector<ChildIndexPair>> childPairsByParent;
     childPairsByParent.reserve(primIndices.size() / 4 + 1);
 
+    // The weakest opinion introducing a child establishes its position.
+    // Collect each composed stack before local layers so a stronger over
+    // cannot move a child introduced by a reference or payload.
+    for (const auto& [path, primIndex] : primIndices) {
+        AppendChildIndexPairsFromOpinionSources(
+            *this, path, primIndex, childPairsByParent);
+    }
+
     // Lazy-eligible paths aren't in primIndices yet (they populate on
     // first GetPrimIndex query), so walk the sublayer-stack layers'
     // own child indices to discover them in authored order.
-    for (size_t li = 0; li < arcOriginLayerCount; ++li) {
+    for (size_t li = arcOriginLayerCount; li-- > 0; ) {
         const Layer& layer = *layers[li];
         const size_t stackId = LayerStackIdForLayer(*this, li);
         const bool checkRelocates =
@@ -796,15 +834,6 @@ void CompositionGraph::BuildChildIndex() {
                     childPairs.push_back({names[i], childPath, nullptr});
                 }
             });
-    }
-
-    // Arc-derived children need the source layer's authored sibling order too.
-    // Walk each cached parent's opinion stack in strength order and map ordered
-    // source children into the composed namespace. The prim-index map pass below
-    // remains as a pointer attachment/fallback path, not the ordering source.
-    for (const auto& [path, primIndex] : primIndices) {
-        AppendChildIndexPairsFromOpinionSources(
-            *this, path, primIndex, childPairsByParent);
     }
 
     // Arc-touched paths come from the primIndices cache: eager-built
@@ -931,15 +960,6 @@ std::string NormalizePath(const std::string& path) {
     std::error_code ec;
     auto canonical = std::filesystem::weakly_canonical(path, ec);
     return ec ? path : canonical.string();
-}
-
-std::string LayerSourcePathForAsset(const std::string& resolvedPath) {
-    if (!IsPackageIdentifier(resolvedPath) && HasUsdzExtension(resolvedPath)) {
-        std::string rootEntry = GetUsdzRootLayerPath(resolvedPath);
-        if (!rootEntry.empty())
-            return MakePackageIdentifier(resolvedPath, rootEntry);
-    }
-    return resolvedPath;
 }
 
 // ============================================================
@@ -1544,7 +1564,7 @@ SublayerGatherResult GatherSublayer(
     accumulated.scale = parentRetiming.scale * effectiveSublayerRetiming.scale;
 
     auto gathered = GatherLayerStack(parseResult.layer,
-                                     LayerSourcePathForAsset(resolvedPath),
+                                     detail::PackageLayerPath(resolvedPath),
                                      accumulated,
                                      std::move(ctx));
     if (!gathered.success) {
@@ -1660,7 +1680,7 @@ GatherResult GatherLayerStackCached(std::shared_ptr<Layer> rootLayer,
                                      const std::string& anchorPath,
                                      const Retiming& parentRetiming,
                                      const ComposeContext& ctx) {
-    const std::string sourceAnchorPath = LayerSourcePathForAsset(anchorPath);
+    const std::string sourceAnchorPath = detail::PackageLayerPath(anchorPath);
     // Apply parent retiming to a base GatherResult gathered with identity.
     auto retimeCopy = [&](const GatherResult& base) {
         GatherResult out;
@@ -1837,15 +1857,18 @@ void BuildPrimIndicesWithRetiming(CompositionGraph& graph) {
 struct ConsumedArcs {
     struct Key {
         size_t layerIndex;
-        Path   primPath;   // pool-interned handle; pointer-compare equality
+        Path   primPath;   // source of the authored arc
+        Path   targetPath; // location where the arc was expanded
         bool operator==(const Key& o) const {
-            return layerIndex == o.layerIndex && primPath == o.primPath;
+            return layerIndex == o.layerIndex && primPath == o.primPath &&
+                   targetPath == o.targetPath;
         }
     };
     struct KeyHash {
         size_t operator()(const Key& k) const noexcept {
             size_t h = std::hash<size_t>{}(k.layerIndex);
             h ^= Path::Hash{}(k.primPath) + 0x9e3779b9 + (h << 6) + (h >> 2);
+            h ^= Path::Hash{}(k.targetPath) + 0x9e3779b9 + (h << 6) + (h >> 2);
             return h;
         }
     };
@@ -1896,12 +1919,6 @@ inline CollectedListOpArcs CollectListOpArcs(
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (sourcePath.IsEmpty()) continue;
 
-        // Skip arcs already consumed in a previous pass. Belt-and-suspenders
-        // with the startIdx skip: startIdx avoids re-scanning old entries,
-        // and ConsumedArcs catches the (rare) case where the same (layer,
-        // source) pair appears in both an old and a new entry.
-        if (alreadyConsumed.count({entry.layerIndex, sourcePath})) continue;
-
         const auto* spec = layer.GetSpec(sourcePath);
         if (!spec || !SpecCanCarryArcs(*spec)) continue;
 
@@ -1909,6 +1926,18 @@ inline CollectedListOpArcs CollectListOpArcs(
         if (!field) continue;
         auto* listOp = field->Get<ListOp<Reference>>();
         if (!listOp) continue;
+
+        // Expand the same source independently at distinct destinations.
+        // Re-entering it below its own expansion would form a cycle.
+        bool consumed = false;
+        for (Path target = primPath; !target.IsEmpty() && !target.IsAbsoluteRoot();
+             target = target.GetParentPath()) {
+            if (alreadyConsumed.count({entry.layerIndex, sourcePath, target})) {
+                consumed = true;
+                break;
+            }
+        }
+        if (consumed) continue;
 
         if (!out.found) {
             out.anchorLayer = graph.layerPaths[entry.layerIndex];
@@ -1957,7 +1986,7 @@ inline std::vector<CollectedListOpPathArcs> CollectListOpPathArcGroups(
         const Layer& layer = graph.GetLayer(entry.layerIndex);
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (sourcePath.IsEmpty()) continue;
-        if (alreadyConsumed.count({entry.layerIndex, sourcePath})) continue;
+        if (alreadyConsumed.count({entry.layerIndex, sourcePath, primPath})) continue;
 
         const auto* spec = layer.GetSpec(sourcePath);
         if (!spec || !SpecCanCarryArcs(*spec)) continue;
@@ -2078,7 +2107,11 @@ bool IndexSinglePrimFromArc(const Layer& layer, const Path& sourcePath,
 
     // Propagate hasArcOpinions from the source spec, which the caller already
     // fetched — avoids the redundant GetSpec(sourcePath) we'd otherwise need.
-    const bool specHasArc = sourceSpec && SpecHasArcOpinion(*sourceSpec);
+    // A selected body can introduce another set on this same prim.
+    // Its selection may come from the outer prim rather than this body.
+    const bool specHasArc = sourceSpec && (SpecHasArcOpinion(*sourceSpec) ||
+        (sourceSpec->GetType() == SpecType::Variant &&
+         sourceSpec->HasField(FieldNames::variantSetNames)));
     if (!it->second.hasArcOpinions && specHasArc)
         it->second.hasArcOpinions = true;
 
@@ -2499,8 +2532,8 @@ static VariantSelectionMap ResolveVariantSelections(
         const Layer& layer = graph.GetLayer(entry.layerIndex);
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (sourcePath.IsEmpty()) continue;
-        const auto* spec = layer.GetPrimSpec(sourcePath);
-        if (!spec) continue;
+        const auto* spec = layer.GetSpec(sourcePath);
+        if (!spec || !SpecCanCarryArcs(*spec)) continue;
         const auto* field = spec->GetField(FieldNames::variantSelection);
         if (!field) continue;
         const auto* dict = field->Get<Dictionary>();
@@ -2676,7 +2709,7 @@ bool ResolvePrimReferences(CompositionGraph& graph,
         const auto& entry = idx->entries[ei];
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (!sourcePath.IsEmpty())
-            consumed.references.insert({entry.layerIndex, sourcePath});
+            consumed.references.insert({entry.layerIndex, sourcePath, primPath});
     }
 
     bool addedLayers = false;
@@ -2946,7 +2979,7 @@ bool ResolvePrimPayloads(CompositionGraph& graph,
         const auto& entry = idx->entries[ei];
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (!sourcePath.IsEmpty())
-            consumed.payloads.insert({entry.layerIndex, sourcePath});
+            consumed.payloads.insert({entry.layerIndex, sourcePath, primPath});
     }
 
     bool addedLayers = false;
@@ -4104,7 +4137,7 @@ ComposeResult ComposeWithRootLayer(std::shared_ptr<Layer> rootLayerPtr,
     ctx.diagnostics = &result.diagnostics;
 
     ComposePhaseTimer timer;
-    const std::string rootAnchorPath = LayerSourcePathForAsset(anchorPath);
+    const std::string rootAnchorPath = detail::PackageLayerPath(anchorPath);
 
     // Phase 1: Gather sublayer stack
     Retiming identity{0.0, 1.0};

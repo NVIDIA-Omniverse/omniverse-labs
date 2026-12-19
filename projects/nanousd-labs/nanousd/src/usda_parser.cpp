@@ -3,7 +3,10 @@
 
 #include "nanousd/usda_parser.h"
 #include "nanousd/resource.h"
+#include "nanousd/relative_path.h"
 #include "unicode_identifier.h"
+#include "time_sample_key.h"
+#include "value_role.h"
 
 #include <algorithm>
 #include <cctype>
@@ -444,13 +447,9 @@ private:
         }
 
         std::string numStr(text_.substr(start, pos_ - start));
-        try {
-            return std::stod(numStr);
-        } catch (const std::out_of_range&) {
-            // Overflow → ±inf; underflow → 0
-            return (numStr[0] == '-') ? -std::numeric_limits<double>::infinity()
-                                      : std::numeric_limits<double>::infinity();
-        }
+        // The lexer has already validated the literal. strtod returns
+        // representable subnormals even when it also sets ERANGE.
+        return std::strtod(numStr.c_str(), nullptr);
     }
 
     int ParseInt() {
@@ -666,7 +665,7 @@ private:
 
     // --- Path references (<...>) ---
 
-    Path ParsePathRef() {
+    Path ParsePathRef(const Path& anchor = {}) {
         SkipWhitespaceAndComments();
         Expect('<');
         std::string pathStr;
@@ -674,7 +673,12 @@ private:
             pathStr += Advance();
         }
         Expect('>');
-        return Path::Parse(pathStr);
+        if (anchor.IsEmpty()) return Path::Parse(pathStr);
+        // Existing layers use <> as an empty item in a relationship list.
+        if (pathStr.empty()) return {};
+        Path path = RelativePath::Parse(pathStr).Anchor(anchor);
+        if (path.IsEmpty() || path.IsAbsoluteRoot()) Error("Invalid property target");
+        return path;
     }
 
     bool PeekPathRef() {
@@ -741,10 +745,32 @@ private:
         }
         // Skip whitespace (not newline-based comments)
         while (!AtEnd() && (Peek() == ' ' || Peek() == '\t')) Advance();
-        if (!MatchStr("1.0")) {
-            Error("Expected version '1.0' after #usda");
+        // Compare complete version components so 1.10 is not read as 1.1.
+        auto component = [&]() {
+            if (Peek() < '0' || Peek() > '9') Error("Invalid USDA version");
+            unsigned v = 0;
+            while (!AtEnd() && Peek() >= '0' && Peek() <= '9') {
+                v = 10 * v + (Peek() - '0');
+                if (v > 255) Error("Invalid USDA version");
+                Advance();
+            }
+            return v;
+        };
+        if (component() != 1 || !MatchStr(".")) Error("Unsupported USDA version");
+        const auto minor = component();
+        unsigned patch = 0;
+        if (MatchStr(".")) {
+            // Existing 1.0 assets use arbitrary-length numeric patch IDs.
+            if (minor == 0) {
+                if (Peek() < '0' || Peek() > '9') Error("Invalid USDA version");
+                while (!AtEnd() && Peek() >= '0' && Peek() <= '9') Advance();
+            } else {
+                patch = component();
+            }
         }
-        // Skip rest of version line (may have extra version components like 1.0.32)
+        if (minor > 4 || (minor == 4 && patch != 0) ||
+            (!AtEnd() && !std::isspace(static_cast<unsigned char>(Peek()))))
+            Error("Unsupported USDA version");
         while (!AtEnd() && Peek() != '\n') Advance();
     }
 
@@ -761,13 +787,10 @@ private:
             SkipWhitespaceAndComments();
             if (PeekChar(')')) break;
 
-            // Standalone quoted string → doc/comment
+            // A standalone string is a comment. Documentation is a
+            // separate field introduced by the doc keyword.
             if (PeekQuotedString()) {
-                auto s = ParseQuotedString();
-                // Treat standalone string as documentation if not already set
-                if (spec.GetDocumentation().empty()) {
-                    spec.SetDocumentation(s);
-                }
+                spec.SetComment(ParseQuotedString());
                 continue;
             }
 
@@ -800,12 +823,17 @@ private:
                 spec.SetTimeCodesPerSecond(ParseNumber());
             } else if (key == "framesPerSecond" && isLayer) {
                 spec.SetFramesPerSecond(ParseNumber());
-            } else if (key == "startTimeCode" && isLayer) {
+            } else if ((key == "startTimeCode" || key == "startFrame") && isLayer) {
                 spec.SetStartTimeCode(ParseNumber());
-            } else if (key == "endTimeCode" && isLayer) {
+            } else if ((key == "endTimeCode" || key == "endFrame") && isLayer) {
                 spec.SetEndTimeCode(ParseNumber());
             } else if (key == "defaultPrim" && isLayer) {
                 spec.SetDefaultPrim(Token(ParseQuotedString()));
+            } else if (key == "upAxis" && isLayer) {
+                spec.SetField(Token(key), Value(Token(ParseQuotedString())));
+            } else if (isLayer && (key == "metersPerUnit" || key == "kilogramsPerUnit")) {
+                // Integer spellings such as metersPerUnit = 1 still denote doubles.
+                spec.SetField(Token(key), Value(ParseNumber()));
             } else if (key == "customLayerData" && isLayer) {
                 spec.SetField(FieldNames::customLayerData, Value(ParseDictionary()));
             } else if (key == "fallbackPrimTypes" && isLayer) {
@@ -1396,6 +1424,8 @@ private:
                     auto order = ParseStringList();
                     primSpec.SetField(FieldNames::propertyOrder,
                         Value(Value::ArrayTag{}, TypeId::Unknown, std::move(order)));
+                } else {
+                    ParseProperty(primPath, "reorder");
                 }
                 RequirePrimItemTerminator(/*allowSemicolon=*/true,
                                           "reorder statement", startLine);
@@ -1419,12 +1449,52 @@ private:
     // Properties (Attributes and Relationships)
     // ============================================================
 
-    void ParseProperty(const Path& primPath) {
+    // Both connectionPaths and targetPaths are anchored at their owning
+    // prim. Separate edits on one spec belong to the same list operation.
+    Value ParsePathListOp(const Path& primPath, const std::string& prefix,
+                          const Value* previous) {
+        std::vector<Path> targets;
+        auto readTarget = [&]() {
+            Path path = ParsePathRef(primPath);
+            if (!path.IsEmpty()) targets.push_back(std::move(path));
+        };
+        if (PeekPathRef()) {
+            readTarget();
+        } else if (MatchChar('[')) {
+            while (!PeekChar(']')) {
+                readTarget();
+                SkipWhitespaceAndComments();
+                if (PeekChar(',')) Advance();
+            }
+            ExpectChar(']');
+        } else if (!MatchIdentifier("None")) {
+            Error("Expected a path, path list or None");
+        }
+
+        ListOp<Path> op;
+        if (previous) {
+            if (const auto* existing = previous->Get<ListOp<Path>>()) op = *existing;
+        }
+        if (prefix.empty()) return Value(ListOp<Path>::CreateExplicit(std::move(targets)));
+        if (prefix == "prepend") op.SetPrependedItems(std::move(targets));
+        else if (prefix == "append") op.SetAppendedItems(std::move(targets));
+        else if (prefix == "delete") op.SetDeletedItems(std::move(targets));
+        else {
+            ListOp<Path>::LegacyEdits edits;
+            if (const auto* existing = op.GetLegacyEdits()) edits = *existing;
+            if (prefix == "add") edits.added = std::move(targets);
+            else edits.ordered = std::move(targets);
+            op.SetLegacyEdits(std::move(edits));
+        }
+        return Value(std::move(op));
+    }
+
+    void ParseProperty(const Path& primPath, std::string listOpPrefix = {}) {
         SkipWhitespaceAndComments();
 
-        // Handle listop prefixes on properties: delete/append/prepend
-        std::string listOpPrefix;
-        if (PeekIdentifier("delete") || PeekIdentifier("append") || PeekIdentifier("prepend")) {
+        if (listOpPrefix.empty() &&
+            (PeekIdentifier("delete") || PeekIdentifier("append") ||
+             PeekIdentifier("prepend") || PeekIdentifier("add"))) {
             // Save position — could be a listop prefix or a type name
             size_t save = pos_;
             int saveLine = line_, saveCol = col_;
@@ -1489,7 +1559,14 @@ private:
             std::string suffix = ParseIdentifier();
             SkipWhitespaceAndComments();
             ExpectChar('=');
-            ParseAttributeSuffix(attrSpec, typeName, suffix);
+            if (suffix == "connect") {
+                const auto* spec = layer_.GetSpec(attrPath);
+                const auto* prev = spec ? spec->GetField(FieldNames::connectionPaths) : nullptr;
+                attrSpec.SetField(FieldNames::connectionPaths,
+                                  ParsePathListOp(primPath, listOpPrefix, prev));
+            } else {
+                ParseAttributeSuffix(attrSpec, typeName, suffix);
+            }
         }
         // Assignment
         else if (MatchChar('=')) {
@@ -1521,6 +1598,9 @@ private:
         auto* existing = layer_.GetSpec(attrPath);
         if (existing) {
             for (const auto& [key, val] : attrSpec.GetFields()) {
+                // A .connect or .timeSamples declaration can follow a
+                // custom attribute without repeating its custom qualifier.
+                if (key == "custom" && existing->GetCustom()) continue;
                 existing->SetField(Token(key), val);
             }
         } else {
@@ -1534,39 +1614,9 @@ private:
             auto ts = ParseTimeSamplesMap(typeName);
             Dictionary tsDict;
             for (auto& [time, val] : ts) {
-                tsDict[std::to_string(time)] = std::move(val);
+                tsDict[TimeSampleKey(time)] = std::move(val);
             }
             attrSpec.SetField(FieldNames::timeSamples, Value(std::move(tsDict)));
-        }
-        else if (suffix == "connect") {
-            SkipWhitespaceAndComments();
-            if (PeekIdentifier("None")) {
-                MatchIdentifier("None");
-            } else {
-                // Spec §6.6.3 + §12.2.6: connectionPaths is a path-typed
-                // list op. Store as ListOp<Path> so the type round-trips
-                // and combining can fold opinions without re-parsing.
-                std::vector<Path> targets;
-                if (PeekPathRef()) {
-                    targets.push_back(ParsePathRef());
-                } else if (PeekChar('[')) {
-                    ExpectChar('[');
-                    while (!PeekChar(']')) {
-                        SkipWhitespaceAndComments();
-                        if (PeekChar(']')) break;
-                        targets.push_back(ParsePathRef());
-                        SkipWhitespaceAndComments();
-                        if (PeekChar(',')) Advance();
-                    }
-                    ExpectChar(']');
-                }
-                if (!targets.empty()) {
-                    ListOp<Path> listOp;
-                    listOp.SetExplicitItems(std::move(targets));
-                    attrSpec.SetField(FieldNames::connectionPaths,
-                                      Value(std::move(listOp)));
-                }
-            }
         }
         else if (suffix == "spline") {
             ParseSplineBlock(attrSpec);
@@ -1714,6 +1764,8 @@ private:
         SkipSplineWS();
         ExpectSplineChar('}');
 
+        std::stable_sort(spline.knots.begin(), spline.knots.end(),
+            [](const auto& a, const auto& b) { return a.time < b.time; });
         attrSpec.SetField(FieldNames::spline, Value(std::move(spline)));
     }
 
@@ -1738,7 +1790,8 @@ private:
         }
 
         double slope = 0.0;
-        ExtrapolationMode mode = ParseExtrapolationMode(slope);
+        auto& boundary = keyword == "pre" ? spline.preLoopBoundary : spline.postLoopBoundary;
+        ExtrapolationMode mode = ParseExtrapolationMode(slope, boundary);
         if (keyword == "pre") {
             spline.preExtrapolationMode  = mode;
             spline.preExtrapolationSlope = slope;
@@ -1750,15 +1803,15 @@ private:
         }
     }
 
-    ExtrapolationMode ParseExtrapolationMode(double& slopeOut) {
+    ExtrapolationMode ParseExtrapolationMode(double& slopeOut,
+                                             std::optional<double>& boundary) {
         std::string ident = ParseSplineIdent();
-        // Optional (<slope>) suffix. Only meaningful for `sloped`;
-        // tolerated on other modes for resilience against real files
-        // that author e.g. `held(0)`.
-        if (PeekSplineChar('(')) {
-            MatchSplineChar('(');
-            slopeOut = ParseSplineNumber();
+        if (ident == "loop") ident += ParseSplineIdent();
+        if (MatchSplineChar('(')) {
+            double number = ParseSplineNumber();
             ExpectSplineChar(')');
+            if (ident.rfind("loop", 0) == 0) boundary = number;
+            else slopeOut = number;
         }
         if (ident == "none")           return ExtrapolationMode::None;
         if (ident == "held")           return ExtrapolationMode::Held;
@@ -1781,15 +1834,41 @@ private:
         return InterpolationMode::Held;  // unreachable
     }
 
+    void ParseSplineTangent(CurveType type, double& width, double& slope,
+                            TangentAlgorithm& algorithm) {
+        ExpectSplineChar('(');
+        slope = ParseSplineNumber();
+        if (MatchSplineChar(',')) {
+            if (!PeekSplineIdent("autoEase") && !PeekSplineIdent("custom")) {
+                // Bezier tangents are (width, slope). Also read the
+                // older two-number Hermite spelling for compatibility.
+                if (type == CurveType::Bezier) {
+                    width = slope;
+                    slope = ParseSplineNumber();
+                } else {
+                    width = ParseSplineNumber();
+                }
+                if (MatchSplineChar(')')) return;
+                ExpectSplineChar(',');
+            }
+            if (MatchSplineIdent("autoEase")) algorithm = TangentAlgorithm::AutoEase;
+            else if (MatchSplineIdent("custom")) algorithm = TangentAlgorithm::Custom;
+            else Error("Unknown spline tangent algorithm");
+        }
+        ExpectSplineChar(')');
+    }
+
     // Parse a single knot entry.
     void ParseSplineKnot(Spline& spline) {
         SplineKnot knot;
         knot.time = ParseSplineNumber();
+        if (!std::isfinite(knot.time)) Error("Expected a finite spline knot time");
         ExpectSplineChar(':');
         knot.value = ParseSplineNumber();
         knot.preValue = knot.value;  // single-valued unless `&` authored
         if (MatchSplineChar('&')) {
-            knot.preValue = ParseSplineNumber();
+            knot.dualValued = true;
+            knot.value = ParseSplineNumber();
         }
 
         // Zero or more ';'-prefixed tangent / custom-data clauses.
@@ -1797,24 +1876,11 @@ private:
             MatchSplineChar(';');
             SkipSplineWS();
             if (PeekSplineChar('{')) {
-                // §12.5.3.6 per-knot custom data. Not surfaced on the
-                // SplineKnot struct yet — skip the dictionary with
-                // balanced-brace matching and move on.
-                MatchSplineChar('{');
-                int depth = 1;
-                while (!AtEnd() && depth > 0) {
-                    if (Peek() == '{') ++depth;
-                    else if (Peek() == '}') --depth;
-                    if (depth > 0) Advance();
-                }
-                ExpectSplineChar('}');
+                knot.customData = std::make_shared<Dictionary>(ParseDictionary());
             } else if (PeekSplineIdent("pre")) {
                 MatchSplineIdent("pre");
-                ExpectSplineChar('(');
-                knot.preTangentSlope = ParseSplineNumber();
-                ExpectSplineChar(',');
-                knot.preTangentWidth = ParseSplineNumber();
-                ExpectSplineChar(')');
+                ParseSplineTangent(spline.curveType, knot.preTangentWidth,
+                                   knot.preTangentSlope, knot.preAlgorithm);
             } else if (PeekSplineIdent("post")) {
                 MatchSplineIdent("post");
                 // Optional interp mode before the tangent parens.
@@ -1823,11 +1889,8 @@ private:
                     knot.nextInterpolationMode = ParseInterpolationMode();
                 }
                 if (PeekSplineChar('(')) {
-                    MatchSplineChar('(');
-                    knot.postTangentSlope = ParseSplineNumber();
-                    ExpectSplineChar(',');
-                    knot.postTangentWidth = ParseSplineNumber();
-                    ExpectSplineChar(')');
+                    ParseSplineTangent(spline.curveType, knot.postTangentWidth,
+                                       knot.postTangentSlope, knot.postAlgorithm);
                 }
             } else {
                 Error("Expected 'pre', 'post', or '{' after ';' in knot");
@@ -1866,7 +1929,8 @@ private:
         if (existingSpec && existingSpec->GetType() == SpecType::Relationship) {
             relSpec = *existingSpec;
         }
-        relSpec.SetCustom(isCustom);
+        relSpec.SetCustom(isCustom || relSpec.GetCustom());
+        relSpec.SetVariability(Variability::Uniform);
 
         SkipWhitespaceAndComments();
 
@@ -1883,56 +1947,9 @@ private:
         }
         else if (MatchChar('=')) {
             SkipWhitespaceAndComments();
-            // Spec §6.6.3 + §12.2.6: targetPaths is a path-typed list op.
-            // Store as ListOp<Path> so the type is preserved through
-            // queries, encoding, and cross-opinion combining.
-            std::vector<Path> targets;
-            bool isBlocked = false;
-
-            if (PeekIdentifier("None")) {
-                MatchIdentifier("None");
-                isBlocked = true;
-            } else if (PeekPathRef()) {
-                auto p = ParsePathRef();
-                if (!p.IsEmpty()) targets.push_back(std::move(p));
-            } else if (PeekChar('[')) {
-                ExpectChar('[');
-                while (!PeekChar(']')) {
-                    SkipWhitespaceAndComments();
-                    if (PeekChar(']')) break;
-                    auto p = ParsePathRef();
-                    if (!p.IsEmpty()) targets.push_back(std::move(p));
-                    SkipWhitespaceAndComments();
-                    if (PeekChar(',')) Advance();
-                }
-                ExpectChar(']');
-            }
-
-            if (isBlocked) {
-                relSpec.SetField(FieldNames::targetPaths, Value(ValueBlock{}));
-            } else if (!targets.empty()) {
-                ListOp<Path> listOp;
-                if (listOpPrefix.empty()) {
-                    listOp.SetExplicitItems(targets);
-                } else if (listOpPrefix == "prepend") {
-                    listOp.SetPrependedItems(targets);
-                } else if (listOpPrefix == "append") {
-                    listOp.SetAppendedItems(targets);
-                } else if (listOpPrefix == "delete") {
-                    listOp.SetDeletedItems(targets);
-                }
-
-                // Combine with existing listop if present (multiple
-                // listop-prefix lines on the same spec accumulate).
-                auto* existing = relSpec.GetField(FieldNames::targetPaths);
-                if (existing && !existing->IsBlock()) {
-                    auto* existingOp = existing->Get<ListOp<Path>>();
-                    if (existingOp) {
-                        listOp = listOp.Combine(*existingOp);
-                    }
-                }
-                relSpec.SetField(FieldNames::targetPaths, Value(std::move(listOp)));
-            }
+            auto value = ParsePathListOp(primPath, listOpPrefix,
+                                         relSpec.GetField(FieldNames::targetPaths));
+            relSpec.SetField(FieldNames::targetPaths, std::move(value));
         }
 
         // Optional metadata — same rationale as the attribute branch:
@@ -2119,33 +2136,6 @@ private:
         return Value(Value::ArrayTag{}, TypeId::Unknown, std::move(values));
     }
 
-    Role RoleForTypeName(std::string typeName) const {
-        if (typeName.size() >= 2 && typeName.substr(typeName.size() - 2) == "[]") {
-            typeName.resize(typeName.size() - 2);
-        }
-        if (typeName == "color3d" || typeName == "color3f" ||
-            typeName == "color3h" || typeName == "color4d" ||
-            typeName == "color4f" || typeName == "color4h") {
-            return Role::Color;
-        }
-        if (typeName == "normal3d" || typeName == "normal3f") {
-            return Role::Normal;
-        }
-        if (typeName == "point3d" || typeName == "point3f") {
-            return Role::Point;
-        }
-        if (typeName == "vector3d" || typeName == "vector3f") {
-            return Role::Vector;
-        }
-        if (typeName == "frame4d") {
-            return Role::Frame;
-        }
-        if (typeName == "texCoord2d" || typeName == "texCoord2f") {
-            return Role::TexCoord;
-        }
-        return Role::None;
-    }
-
     void ApplyRoleFromTypeName(Value& value, const std::string& typeName) const {
         if (value.IsBlock()) return;
         Role role = RoleForTypeName(typeName);
@@ -2155,6 +2145,8 @@ private:
     // Parse a typed value based on the type name
     Value ParseTypedValue(const std::string& typeName) {
         SkipWhitespaceAndComments();
+        if (PeekIdentifier("AnimationBlock"))
+            Error("Unsupported USDA AnimationBlock. Flatten the layer with OpenUSD.");
 
         // Value block
         if (PeekIdentifier("None")) {
@@ -2171,6 +2163,8 @@ private:
         }
 
         if (isArray) {
+            if (PeekIdentifier("edit"))
+                Error("Unsupported USDA array edit. Flatten the layer with OpenUSD.");
             Value value = ParseTypedArray(baseType);
             ApplyRoleFromTypeName(value, typeName);
             return value;
@@ -2227,6 +2221,9 @@ private:
         if (typeName == "asset") {
             return Value(Value::AssetTag{}, ParseAssetRef());
         }
+        if (typeName == "duration") {
+            return Value(Value::DurationTag{}, ParseNumber());
+        }
         if (typeName == "timecode") {
             return Value(static_cast<TimeCode>(ParseNumber()), nullptr);
         }
@@ -2236,7 +2233,7 @@ private:
             return Value(ParseVec<Float, 2>());
         }
         if (typeName == "float3" || typeName == "point3f" || typeName == "normal3f" ||
-            typeName == "vector3f" || typeName == "color3f") {
+            typeName == "vector3f" || typeName == "color3f" || typeName == "texCoord3f") {
             return Value(ParseVec<Float, 3>());
         }
         if (typeName == "float4" || typeName == "color4f") {
@@ -2246,7 +2243,7 @@ private:
             return Value(ParseVec<Double, 2>());
         }
         if (typeName == "double3" || typeName == "point3d" || typeName == "normal3d" ||
-            typeName == "vector3d" || typeName == "color3d") {
+            typeName == "vector3d" || typeName == "color3d" || typeName == "texCoord3d") {
             return Value(ParseVec<Double, 3>());
         }
         if (typeName == "double4" || typeName == "color4d") {
@@ -2261,13 +2258,14 @@ private:
         if (typeName == "int4") {
             return Value(ParseVecInt<4>());
         }
-        if (typeName == "half2") {
+        if (typeName == "half2" || typeName == "texCoord2h") {
             auto v = ParseVec<Float, 2>();
             GfVec2h result;
             result[0] = Half(v[0]); result[1] = Half(v[1]);
             return Value(result);
         }
-        if (typeName == "half3" || typeName == "color3h") {
+        if (typeName == "half3" || typeName == "point3h" || typeName == "normal3h" ||
+            typeName == "vector3h" || typeName == "color3h" || typeName == "texCoord3h") {
             auto v = ParseVec<Float, 3>();
             GfVec3h result;
             for (int i = 0; i < 3; i++) result[i] = Half(v[i]);
@@ -2434,6 +2432,8 @@ private:
             return ParseTypedArrayOf<Token>(TypeId::Token, [this]() { return Token(ParseQuotedString()); });
         if (elemType == "asset")
             return ParseTypedArrayOf<String>(TypeId::Asset, [this]() { return ParseAssetRef(); });
+        if (elemType == "duration")
+            return ParseTypedArrayOf<Double>(TypeId::Duration, [this]() { return ParseNumber(); });
         if (elemType == "timecode")
             return ParseTypedArrayOf<TimeCode>(TypeId::TimeCode, [this]() {
                 return static_cast<TimeCode>(ParseNumber());
@@ -2443,7 +2443,7 @@ private:
         if (elemType == "float2" || elemType == "texCoord2f")
             return ParseTypedArrayOf<GfVec2f>(TypeId::Float2, [this]() { return ParseVec<Float, 2>(); });
         if (elemType == "float3" || elemType == "point3f" || elemType == "normal3f" ||
-            elemType == "vector3f" || elemType == "color3f")
+            elemType == "vector3f" || elemType == "color3f" || elemType == "texCoord3f")
             return ParseTypedArrayOf<GfVec3f>(TypeId::Float3, [this]() { return ParseVec<Float, 3>(); });
         if (elemType == "float4" || elemType == "color4f")
             return ParseTypedArrayOf<GfVec4f>(TypeId::Float4, [this]() { return ParseVec<Float, 4>(); });
@@ -2452,7 +2452,7 @@ private:
         if (elemType == "double2" || elemType == "texCoord2d")
             return ParseTypedArrayOf<GfVec2d>(TypeId::Double2, [this]() { return ParseVec<Double, 2>(); });
         if (elemType == "double3" || elemType == "point3d" || elemType == "normal3d" ||
-            elemType == "vector3d" || elemType == "color3d")
+            elemType == "vector3d" || elemType == "color3d" || elemType == "texCoord3d")
             return ParseTypedArrayOf<GfVec3d>(TypeId::Double3, [this]() { return ParseVec<Double, 3>(); });
         if (elemType == "double4" || elemType == "color4d")
             return ParseTypedArrayOf<GfVec4d>(TypeId::Double4, [this]() { return ParseVec<Double, 4>(); });
@@ -2466,12 +2466,13 @@ private:
             return ParseTypedArrayOf<GfVec4i>(TypeId::Int4, [this]() { return ParseVecInt<4>(); });
 
         // Vec types — half
-        if (elemType == "half2")
+        if (elemType == "half2" || elemType == "texCoord2h")
             return ParseTypedArrayOf<GfVec2h>(TypeId::Half2, [this]() {
                 auto v = ParseVec<Float, 2>();
                 GfVec2h r; r[0] = Half(v[0]); r[1] = Half(v[1]); return r;
             });
-        if (elemType == "half3" || elemType == "color3h")
+        if (elemType == "half3" || elemType == "point3h" || elemType == "normal3h" ||
+            elemType == "vector3h" || elemType == "color3h" || elemType == "texCoord3h")
             return ParseTypedArrayOf<GfVec3h>(TypeId::Half3, [this]() {
                 auto v = ParseVec<Float, 3>();
                 GfVec3h r; for (int i = 0; i < 3; i++) r[i] = Half(v[i]); return r;

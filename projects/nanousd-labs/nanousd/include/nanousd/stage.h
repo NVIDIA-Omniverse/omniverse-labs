@@ -450,7 +450,10 @@ public:
     std::vector<UsdPrim> GetRootPrims() const;
     UsdPrim GetPrimAtPath(const Path& path) const;
     bool HasPrimAtPath(const Path& path) const;
+    // The default scene traversal omits classes and their descendants.
     std::vector<UsdPrim> Traverse() const;
+    // Include abstract prims when inspecting or saving authored data.
+    std::vector<UsdPrim> TraverseIncludingClasses() const;
 
     // --- Stage metadata (from resolved root layer spec) ---
 
@@ -491,6 +494,9 @@ public:
 
     bool IsInstance(const Path& path) const;
     bool IsPrototypeRoot(const Path& path) const;
+    // Instance roots can carry local opinions. Their descendants and
+    // the contents of the shared prototype are read-only.
+    bool CanAuthorPrim(const Path& path) const;
     Path GetPrototypePath(const Path& instancePath) const;
     const std::vector<Path>& GetPrototypePaths() const;
     const std::vector<Path>& GetInstancePaths(const Path& prototypePath) const;
@@ -515,6 +521,7 @@ private:
                           bool hasPopulationMask);
     void Populate();
     void EnsurePopulated() const;
+    std::vector<UsdPrim> TraverseImpl(bool includeClasses) const;
     bool ShouldPopulate(const Spec& spec) const;
     bool IsInPrototypeNamespace(const Path& path) const;
     bool PopulationMaskIncludes(const Path& path) const;
@@ -556,5 +563,9 @@ private:
 // through the opinion stack. Composition operators and value-source metadata
 // such as clips/splines are removed from the result.
 NANOUSD_CORE_API Layer FlattenStage(const Stage& stage);
+
+// Compose a standalone file while keeping editable animation curves.
+// The explicit flatten API above retains its sampled-output contract.
+NANOUSD_CORE_API Layer FlattenStageForExport(const Stage& stage);
 
 } // namespace nanousd

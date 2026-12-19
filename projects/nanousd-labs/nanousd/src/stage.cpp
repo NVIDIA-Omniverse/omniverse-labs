@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "nanousd/stage.h"
+#include "usdz_internal.h"
 #include "nanousd/clips.h"
 #include "nanousd/schema.h"
 #include "nanousd/spline.h"
 #include "nanousd/usd_parser.h"
 #include "path_pool.h"   // for GetCachedPathElements (internal, no-copy element access)
+#include "time_sample_key.h"
+#include "value_role.h"
+#include "uri.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +22,7 @@
 #include <sstream>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -152,33 +157,6 @@ static Token ComputePrimColorSpaceName(const CompositionGraph* graph,
                                        const PrimIndex* primIndex,
                                        const Path& primPath);
 
-static Role RoleForTypeName(std::string typeName) {
-    if (typeName.size() >= 2 && typeName.substr(typeName.size() - 2) == "[]") {
-        typeName.resize(typeName.size() - 2);
-    }
-    if (typeName == "color3d" || typeName == "color3f" ||
-        typeName == "color3h" || typeName == "color4d" ||
-        typeName == "color4f" || typeName == "color4h") {
-        return Role::Color;
-    }
-    if (typeName == "normal3d" || typeName == "normal3f") {
-        return Role::Normal;
-    }
-    if (typeName == "point3d" || typeName == "point3f") {
-        return Role::Point;
-    }
-    if (typeName == "vector3d" || typeName == "vector3f") {
-        return Role::Vector;
-    }
-    if (typeName == "frame4d") {
-        return Role::Frame;
-    }
-    if (typeName == "texCoord2d" || typeName == "texCoord2f") {
-        return Role::TexCoord;
-    }
-    return Role::None;
-}
-
 static void ApplyRoleFromTypeName(Value& value, const Token& typeName) {
     if (value.IsBlock()) return;
     Role role = RoleForTypeName(typeName.GetString());
@@ -297,18 +275,23 @@ const Value* UsdAttribute::GetFallback() const {
     return nullptr;
 }
 
-bool UsdAttribute::HasTimeSamples() const {
-    if (graph_ && primIndex_) {
-        for (const auto& entry : primIndex_->entries) {
-            const Layer& layer = graph_->GetLayer(entry.layerIndex);
-            Path sourcePath = OpinionSourcePath(entry, path_);
-            if (sourcePath.IsEmpty()) continue;
-            const auto* spec = layer.GetAttributeSpec(sourcePath);
-            if (spec && spec->HasField(FieldNames::timeSamples)) return true;
-        }
-        return false;
+static std::vector<double> ClipTimes(const CompositionGraph& graph, const OpinionEntry& entry,
+                                     const Spec& prim, const Path& source) {
+    if (!prim.HasField(FieldNames::clips)) return {};
+    auto sets = MaterializeClipSetsForLayer(prim, graph.layerPaths[entry.layerIndex],
+                                            entry.layerIndex, graph.resolver);
+    if (!graph.clipLayerCache) graph.clipLayerCache = std::make_shared<ClipLayerCache>();
+    for (const auto& set : sets) {
+        auto times = GetClipTimeSampleTimes(set, source, source.GetPrimPath(), *graph.clipLayerCache);
+        if (times.empty()) continue;
+        for (auto& t : times) t = t * entry.retiming.scale + entry.retiming.offset;
+        return times;
     }
-    return spec_ && spec_->HasField(FieldNames::timeSamples);
+    return {};
+}
+
+bool UsdAttribute::HasTimeSamples() const {
+    return !GetTimeSampleTimes().empty();
 }
 
 const Value* UsdAttribute::GetTimeSamplesField() const {
@@ -331,26 +314,28 @@ std::vector<double> UsdAttribute::GetTimeSampleTimes() const {
     std::vector<double> times;
 
     if (graph_ && primIndex_) {
-        // First layer with timeSamples wins, apply forward retiming
+        // The same strongest source must supply keys and values.
         for (const auto& entry : primIndex_->entries) {
             const Layer& layer = graph_->GetLayer(entry.layerIndex);
-            Path sourcePath = OpinionSourcePath(entry, path_);
-            if (sourcePath.IsEmpty()) continue;
-            const auto* spec = layer.GetAttributeSpec(sourcePath);
-            if (!spec) continue;
-            auto* tsField = spec->GetField(FieldNames::timeSamples);
-            if (!tsField) continue;
-            auto* dict = tsField->Get<Dictionary>();
-            if (!dict) continue;
-            times.reserve(dict->size());
-            for (const auto& [key, _] : *dict) {
-                double t = std::stod(key);
-                // Apply forward retiming: composed_time = t * scale + offset
-                t = t * entry.retiming.scale + entry.retiming.offset;
-                times.push_back(t);
+            Path source = OpinionSourcePath(entry, path_);
+            if (source.IsEmpty()) continue;
+            if (const auto* spec = layer.GetAttributeSpec(source)) {
+                const auto* field = spec->GetField(FieldNames::timeSamples);
+                const auto* samples = field ? field->Get<Dictionary>() : nullptr;
+                if (samples && !samples->empty()) {
+                    times.reserve(samples->size());
+                    for (const auto& kv : *samples)
+                        times.push_back(std::stod(kv.first) * entry.retiming.scale + entry.retiming.offset);
+                    std::sort(times.begin(), times.end());
+                    return times;
+                }
+                if ((field && field->IsBlock()) || spec->HasField(FieldNames::spline) ||
+                    spec->HasField(FieldNames::defaultValue)) return {};
             }
-            std::sort(times.begin(), times.end());
-            return times;
+            if (const auto* prim = layer.GetPrimSpec(source.GetPrimPath())) {
+                auto keys = ClipTimes(*graph_, entry, *prim, source);
+                if (!keys.empty()) return keys;
+            }
         }
         return times;
     }
@@ -451,15 +436,17 @@ std::vector<Path> UsdAttribute::GetConnections() const {
 
 Spec* UsdAttribute::GetOrCreateMutableSpec() {
     if (layerIndex_ == kNoLayer) return nullptr;
-    auto* spec = GetMutableLayer().GetSpec(path_);
-    if (spec) return spec;
-    Spec newSpec(SpecType::Attribute);
-    // Populate typeName from schema definition so the USDA writer
-    // can emit a proper type declaration for schema-defined attributes.
-    if (hasSchemaDef_ && !schemaDef_.typeName.empty()) {
-        newSpec.SetTypeName(Token(schemaDef_.typeName));
-    }
-    GetMutableLayer().SetSpec(path_, std::move(newSpec));
+    if (auto* spec = GetMutableLayer().GetSpec(path_))
+        return spec->GetType() == SpecType::Attribute ? spec : nullptr;
+    // Carry the declaration across, leaving the weaker value in its layer.
+    Spec attr(SpecType::Attribute);
+    attr.SetTypeName(GetTypeName());
+    if (IsCustom()) attr.SetCustom(true);
+    if (GetVariability() == Variability::Uniform)
+        attr.SetVariability(Variability::Uniform);
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_.GetPrimPath()))
+        return nullptr;
+    GetMutableLayer().SetSpec(path_, std::move(attr));
     return GetMutableLayer().GetSpec(path_);
 }
 
@@ -477,13 +464,7 @@ bool UsdAttribute::SetTimeSample(double time, Value val) {
     if (!spec) return false;
     ApplyRoleFromTypeName(val, GetTypeName());
 
-    std::string timeKey;
-    if (time == static_cast<int64_t>(time)) {
-        timeKey = std::to_string(static_cast<int64_t>(time));
-    } else {
-        timeKey = std::to_string(time);
-    }
-
+    const auto timeKey = TimeSampleKey(time);
     auto* existingField = spec->GetField(FieldNames::timeSamples);
     if (existingField) {
         auto* constDict = existingField->Get<Dictionary>();
@@ -522,6 +503,8 @@ bool UsdAttribute::ClearTimeSamples() {
 bool UsdAttribute::Block() {
     auto* spec = GetOrCreateMutableSpec();
     if (!spec) return false;
+    spec->RemoveField(FieldNames::timeSamples);
+    spec->RemoveField(FieldNames::spline);
     spec->SetField(FieldNames::defaultValue, Value(ValueBlock{}));
     spec_ = GetMutableLayer().GetAttributeSpec(path_);
     return true;
@@ -537,6 +520,7 @@ UsdAttribute UsdPrim::CreateAttribute(const Token& name,
     if (layerIndex_ == kNoLayer || path_.IsEmpty()) return {};
     Path propPath = path_.AppendProperty(name);
     if (propPath.IsEmpty()) return {};
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_)) return {};
 
     auto* existing = GetMutableLayer().GetAttributeSpec(propPath);
     if (existing) {
@@ -556,6 +540,7 @@ UsdRelationship UsdPrim::CreateRelationship(const Token& name) {
     if (layerIndex_ == kNoLayer || path_.IsEmpty()) return {};
     Path propPath = path_.AppendProperty(name);
     if (propPath.IsEmpty()) return {};
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_)) return {};
 
     auto* existing = GetMutableLayer().GetRelationshipSpec(propPath);
     if (existing) {
@@ -584,8 +569,8 @@ bool UsdPrim::ApplyAPI(const Token& schemaName) {
     ListOp<Token> newOp;
     newOp.SetPrependedItems({schemaName});
 
-    // Get the spec to write to
-    auto* spec = GetMutableLayer().GetPrimSpec(path_);
+    auto* spec = layerIndex_ == 0 ? graph_->EnsureRootPrim(path_)
+                                 : GetMutableLayer().GetSpec(path_);
     if (!spec) return false;
 
     // Combine with existing
@@ -595,8 +580,7 @@ bool UsdPrim::ApplyAPI(const Token& schemaName) {
             newOp = newOp.Combine(*existingOp);
         }
     }
-    const_cast<Spec*>(spec)->SetField(FieldNames::apiSchemas,
-                                       Value(std::move(newOp)));
+    spec->SetField(FieldNames::apiSchemas, Value(std::move(newOp)));
     if (graph_) graph_->InvalidatePrimDefCache(path_.GetText());
     return true;
 }
@@ -610,14 +594,20 @@ bool UsdPrim::ApplyAPI(const Token& schemaName,
 
 Spec* UsdRelationship::GetOrCreateMutableSpec() {
     if (layerIndex_ == kNoLayer) return nullptr;
-    auto* spec = GetMutableLayer().GetSpec(path_);
-    if (spec) return spec;
+    if (auto* spec = GetMutableLayer().GetSpec(path_))
+        return spec->GetType() == SpecType::Relationship ? spec : nullptr;
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_.GetPrimPath()))
+        return nullptr;
     Spec newSpec(SpecType::Relationship);
+    if (IsCustom()) newSpec.SetCustom(true);
     GetMutableLayer().SetSpec(path_, std::move(newSpec));
     return GetMutableLayer().GetSpec(path_);
 }
 
 bool UsdRelationship::SetTargets(const std::vector<Path>& targets) {
+    for (const auto& target : targets) {
+        if (target.IsEmpty() || target.IsAbsoluteRoot()) return false;
+    }
     auto* spec = GetOrCreateMutableSpec();
     if (!spec) return false;
     ListOp<Path> op;
@@ -628,11 +618,25 @@ bool UsdRelationship::SetTargets(const std::vector<Path>& targets) {
 }
 
 bool UsdRelationship::AddTarget(const Path& target) {
+    if (target.IsEmpty() || target.IsAbsoluteRoot()) return false;
     auto* spec = GetOrCreateMutableSpec();
     if (!spec) return false;
-    auto existing = GetTargets();
-    existing.push_back(target);
-    return SetTargets(existing);
+
+    // AddTarget edits the back of the local prepend list. Turning the
+    // composed targets into an explicit list would freeze weaker layers.
+    ListOp<Path> op;
+    if (const auto* field = spec->GetField(FieldNames::targetPaths)) {
+        if (const auto* current = field->Get<ListOp<Path>>()) op = *current;
+        else if (field->IsBlock()) op.SetExplicitItems({});
+    }
+    auto items = op.IsExplicit() ? op.GetExplicitItems() : op.GetPrependedItems();
+    items.erase(std::remove(items.begin(), items.end(), target), items.end());
+    items.push_back(target);
+    if (op.IsExplicit()) op.SetExplicitItems(std::move(items));
+    else op.SetPrependedItems(std::move(items));
+    spec->SetField(FieldNames::targetPaths, Value(std::move(op)));
+    spec_ = GetMutableLayer().GetRelationshipSpec(path_);
+    return true;
 }
 
 bool UsdRelationship::ClearTargets() {
@@ -662,7 +666,7 @@ Half Lerp<Half>(Half a, Half b, double t) {
 }
 
 template <typename T, size_t N>
-Vec<T, N> LerpVec(const Vec<T, N>& a, const Vec<T, N>& b, double t) {
+Vec<T, N> Lerp(const Vec<T, N>& a, const Vec<T, N>& b, double t) {
     Vec<T, N> result;
     for (size_t i = 0; i < N; ++i) {
         result[i] = Lerp(a[i], b[i], t);
@@ -671,7 +675,7 @@ Vec<T, N> LerpVec(const Vec<T, N>& a, const Vec<T, N>& b, double t) {
 }
 
 template <typename T, size_t R, size_t C>
-Matrix<T, R, C> LerpMatrix(const Matrix<T, R, C>& a, const Matrix<T, R, C>& b, double t) {
+Matrix<T, R, C> Lerp(const Matrix<T, R, C>& a, const Matrix<T, R, C>& b, double t) {
     Matrix<T, R, C> result;
     for (size_t i = 0; i < R * C; ++i) {
         result.data[i] = Lerp(a.data[i], b.data[i], t);
@@ -690,7 +694,7 @@ template <> inline double FromDouble<double>(double v) { return v; }
 template <> inline Half FromDouble<Half>(double v) { return Half(static_cast<float>(v)); }
 
 template <typename T>
-Quat<T> SlerpQuat(const Quat<T>& a, const Quat<T>& b, double t) {
+Quat<T> Lerp(const Quat<T>& a, const Quat<T>& b, double t) {
     double dot = 0;
     for (int i = 0; i < 4; ++i) {
         dot += ToDouble(a[i]) * ToDouble(b[i]);
@@ -728,93 +732,58 @@ Quat<T> SlerpQuat(const Quat<T>& a, const Quat<T>& b, double t) {
     return result;
 }
 
-Value PreserveInterpolatedRole(Value result, const Value& lower, const Value& upper) {
-    if (lower.GetRole() != Role::None && lower.GetRole() == upper.GetRole()) {
-        result.SetRole(lower.GetRole());
+// Scalars and arrays follow the same interpolation rules, including
+// spherical interpolation for each quaternion. Preserve the authored
+// type (in particular timecode and duration) and any common role.
+template <typename T>
+Value InterpolateTyped(const Value& lower, const Value& upper, double t) {
+    Value result;
+    if (lower.IsArray()) {
+        const auto* a = lower.Get<std::vector<T>>();
+        const auto* b = upper.Get<std::vector<T>>();
+        if (!a || !b || a->size() != b->size()) return {};
+        std::vector<T> values;
+        values.reserve(a->size());
+        for (size_t i = 0; i < a->size(); ++i) {
+            values.push_back(Lerp((*a)[i], (*b)[i], t));
+        }
+        result = Value(Value::ArrayTag{}, lower.GetTypeId(), std::move(values));
+    } else {
+        const auto* a = lower.Get<T>();
+        const auto* b = upper.Get<T>();
+        if (!a || !b) return {};
+        result = lower;
+        *result.Get<T>() = Lerp(*a, *b, t);
     }
+    result.SetRole(lower.GetRole() == upper.GetRole() ? lower.GetRole() : Role::None);
     return result;
 }
 
 Value LinearInterpolate(const Value& lower, const Value& upper, double t) {
-    if (auto* a = lower.Get<Half>()) {
-        if (auto* b = upper.Get<Half>())
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
+    if (lower.GetTypeId() != upper.GetTypeId() || lower.IsArray() != upper.IsArray()) return {};
+    switch (lower.GetTypeId()) {
+        case TypeId::Half: return InterpolateTyped<Half>(lower, upper, t);
+        case TypeId::Float: return InterpolateTyped<Float>(lower, upper, t);
+        case TypeId::Duration:
+        case TypeId::TimeCode:
+        case TypeId::Double: return InterpolateTyped<Double>(lower, upper, t);
+        case TypeId::Half2: return InterpolateTyped<GfVec2h>(lower, upper, t);
+        case TypeId::Half3: return InterpolateTyped<GfVec3h>(lower, upper, t);
+        case TypeId::Half4: return InterpolateTyped<GfVec4h>(lower, upper, t);
+        case TypeId::Float2: return InterpolateTyped<GfVec2f>(lower, upper, t);
+        case TypeId::Float3: return InterpolateTyped<GfVec3f>(lower, upper, t);
+        case TypeId::Float4: return InterpolateTyped<GfVec4f>(lower, upper, t);
+        case TypeId::Double2: return InterpolateTyped<GfVec2d>(lower, upper, t);
+        case TypeId::Double3: return InterpolateTyped<GfVec3d>(lower, upper, t);
+        case TypeId::Double4: return InterpolateTyped<GfVec4d>(lower, upper, t);
+        case TypeId::Matrix2d: return InterpolateTyped<GfMatrix2d>(lower, upper, t);
+        case TypeId::Matrix3d: return InterpolateTyped<GfMatrix3d>(lower, upper, t);
+        case TypeId::Matrix4d: return InterpolateTyped<GfMatrix4d>(lower, upper, t);
+        case TypeId::Quath: return InterpolateTyped<GfQuath>(lower, upper, t);
+        case TypeId::Quatf: return InterpolateTyped<GfQuatf>(lower, upper, t);
+        case TypeId::Quatd: return InterpolateTyped<GfQuatd>(lower, upper, t);
+        default: return {};
     }
-    if (auto* a = lower.Get<Float>()) {
-        if (auto* b = upper.Get<Float>())
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<Double>()) {
-        if (auto* b = upper.Get<Double>())
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
-    }
-    if (lower.GetTypeId() == TypeId::TimeCode) {
-        auto* a = lower.Get<TimeCode>();
-        auto* b = upper.Get<TimeCode>();
-        if (a && b)
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t), nullptr), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec2h>()) {
-        if (auto* b = upper.Get<GfVec2h>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec3h>()) {
-        if (auto* b = upper.Get<GfVec3h>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec4h>()) {
-        if (auto* b = upper.Get<GfVec4h>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec2f>()) {
-        if (auto* b = upper.Get<GfVec2f>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec3f>()) {
-        if (auto* b = upper.Get<GfVec3f>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec4f>()) {
-        if (auto* b = upper.Get<GfVec4f>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec2d>()) {
-        if (auto* b = upper.Get<GfVec2d>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec3d>()) {
-        if (auto* b = upper.Get<GfVec3d>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec4d>()) {
-        if (auto* b = upper.Get<GfVec4d>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfMatrix2d>()) {
-        if (auto* b = upper.Get<GfMatrix2d>())
-            return PreserveInterpolatedRole(Value(LerpMatrix(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfMatrix3d>()) {
-        if (auto* b = upper.Get<GfMatrix3d>())
-            return PreserveInterpolatedRole(Value(LerpMatrix(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfMatrix4d>()) {
-        if (auto* b = upper.Get<GfMatrix4d>())
-            return PreserveInterpolatedRole(Value(LerpMatrix(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfQuath>()) {
-        if (auto* b = upper.Get<GfQuath>())
-            return PreserveInterpolatedRole(Value(SlerpQuat(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfQuatf>()) {
-        if (auto* b = upper.Get<GfQuatf>())
-            return PreserveInterpolatedRole(Value(SlerpQuat(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfQuatd>()) {
-        if (auto* b = upper.Get<GfQuatd>())
-            return PreserveInterpolatedRole(Value(SlerpQuat(*a, *b, t)), lower, upper);
-    }
-    return {};
 }
 
 } // end anonymous namespace
@@ -854,11 +823,10 @@ UsdResolvedValue ResolveTimeSample(const Dictionary& samples, double time,
                 return {*sorted[i + 1].value, true};
             }
 
-            if (sorted[i].value->IsBlock() || sorted[i + 1].value->IsBlock()) {
-                return {};
-            }
-
-            if (interp == UsdInterpolationType::Held) {
+            // A block takes effect at its own time. Hold the preceding
+            // sample until then, even with linear interpolation.
+            if (sorted[i].value->IsBlock()) return {};
+            if (sorted[i + 1].value->IsBlock() || interp == UsdInterpolationType::Held) {
                 return {*sorted[i].value, true};
             }
 
@@ -880,19 +848,28 @@ UsdResolvedValue ResolveTimeSample(const Dictionary& samples, double time,
 namespace {
 
 // Remap time samples in a Dictionary according to a retiming
+// Layer offsets move an absolute timecode, while only the scale
+// affects a duration. Ordinary doubles are independent of both.
+static Value RetimeValue(Value v, const Retiming& timing) {
+    const auto type = v.GetTypeId();
+    if (type != TypeId::TimeCode && type != TypeId::Duration) return v;
+    const double offset = type == TypeId::TimeCode ? timing.offset : 0.0;
+    if (timing.scale == 1 && offset == 0) return v;
+    if (auto* values = v.Get<std::vector<Double>>()) {
+        for (double& x : *values) x = x * timing.scale + offset;
+    } else if (auto* x = v.Get<Double>()) {
+        *x = *x * timing.scale + offset;
+    }
+    return v;
+}
+
 Dictionary RemapTimeSamples(const Dictionary& samples, const Retiming& retiming) {
     if (retiming.offset == 0.0 && retiming.scale == 1.0) return samples;
     Dictionary remapped;
     for (const auto& [timeStr, value] : samples) {
         double t = std::stod(timeStr);
         double newTime = t * retiming.scale + retiming.offset;
-        std::string newKey;
-        if (newTime == static_cast<int64_t>(newTime)) {
-            newKey = std::to_string(static_cast<int64_t>(newTime));
-        } else {
-            newKey = std::to_string(newTime);
-        }
-        remapped[newKey] = value;
+        remapped[TimeSampleKey(newTime)] = RetimeValue(value, retiming);
     }
     return remapped;
 }
@@ -1044,10 +1021,15 @@ static ListOp<Path> MapPathListOpToTarget(
         return ListOp<Path>::CreateExplicit(
             MapPathListItemsToTarget(lop.GetExplicitItems(), mapping));
     }
-    return ListOp<Path>::CreateComposable(
+    auto result = ListOp<Path>::CreateComposable(
         MapPathListItemsToTarget(lop.GetPrependedItems(), mapping),
         MapPathListItemsToTarget(lop.GetAppendedItems(), mapping),
         MapPathListItemsToTarget(lop.GetDeletedItems(), mapping));
+    if (const auto* edits = lop.GetLegacyEdits()) {
+        result.SetLegacyEdits({MapPathListItemsToTarget(edits->added, mapping),
+                               MapPathListItemsToTarget(edits->ordered, mapping)});
+    }
+    return result;
 }
 
 // Spec §12.2.6 — combine a generic listop metadata field across the
@@ -1075,6 +1057,7 @@ static std::optional<ListOp<T>> ResolveListOpField(
         SpecType specType) {
     if (!primIndex) return std::nullopt;
     std::optional<ListOp<T>> accumulator;
+    std::vector<ListOp<T>> deferred;
     for (const auto& entry : primIndex->entries) {
         const Layer& layer = graph.GetLayer(entry.layerIndex);
         Path sourcePath = OpinionSourcePath(entry, path);
@@ -1103,6 +1086,13 @@ static std::optional<ListOp<T>> ResolveListOpField(
         ListOp<T> contribution = *lop;
         if constexpr (std::is_same_v<T, Path>) {
             contribution = MapPathListOpToTarget(*lop, entry.pathMapping);
+            // Legacy order edits need the complete list below them.
+            if (contribution.GetLegacyEdits()) {
+                if (accumulator) deferred.push_back(std::move(*accumulator));
+                deferred.push_back(std::move(contribution));
+                accumulator.reset();
+                continue;
+            }
         }
         if (!accumulator) {
             accumulator = std::move(contribution);
@@ -1110,6 +1100,13 @@ static std::optional<ListOp<T>> ResolveListOpField(
             // accumulator is stronger; lop is the next weaker contribution.
             accumulator = accumulator->Combine(contribution);
         }
+    }
+    if (!deferred.empty()) {
+        auto result = ListOp<T>::CreateExplicit(accumulator ? accumulator->GetItems()
+                                                          : std::vector<T>{});
+        for (auto it = deferred.rbegin(); it != deferred.rend(); ++it)
+            result = it->Combine(result);
+        return result;
     }
     return accumulator;
 }
@@ -1249,7 +1246,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         ResolveAssetValue(copy, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         return {std::move(copy), true};
                     }
-                    return {*authored, true};
+                    return {RetimeValue(*authored, entry.retiming), true};
                 }
             }
             auto* fb = GetFallback();
@@ -1276,10 +1273,8 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
 
     // Time-varying query — single per-opinion walk (spec §12.3, §12.3.4.5).
     // Strongest opinion first; within each opinion the field priority is
-    // timeSamples > spline > default > clips. Spline evaluation isn't
-    // implemented yet (the slot is reserved). "Clip data is just weaker
-    // than Local" (§12.3.4.5): an opinion's locally authored value beats
-    // any clips authored at the same opinion.
+    // timeSamples > spline > default > clips. A locally authored value
+    // wins over clips at the same opinion.
     if (graph_ && primIndex_) {
         for (const auto& entry : primIndex_->entries) {
             const Layer& layer = graph_->GetLayer(entry.layerIndex);
@@ -1312,6 +1307,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                                 if (resolved.value.GetTypeId() == TypeId::Asset && graph_->resolver) {
                                     ResolveAssetValue(resolved.value, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                                 }
+                                resolved.value = RetimeValue(std::move(resolved.value), entry.retiming);
                                 return resolved;
                             }
                             auto* fb = GetFallback();
@@ -1320,36 +1316,21 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         }
                     }
                 }
-                // Priority 2: spline (§12.5.3). A `none` segment or
-                // a `none` extrapolation boundary returns nullopt and
-                // falls through to the opinion's default below — per
-                // §7.4.2.4.2 the `none` interp mode represents an
-                // explicit value block across that segment.
-                //
-                // Spline storage is always double (spec §7.4.2.4 allows
-                // half/float/double; we widen at parse). Narrow back to
-                // the attribute's authored typeName before returning so
-                // callers that do Get<Float>() / Get<Half>() see the
-                // expected concrete type.
-                auto* splineField = spec->GetField(FieldNames::spline);
-                if (splineField && !splineField->IsBlock()) {
-                    if (const auto* s = splineField->Get<Spline>()) {
-                        auto v = EvaluateSpline(*s, queryTime);
-                        if (v) {
-                            if (auto* d = v->Get<Double>()) {
-                                if (auto* tn = spec->GetField(FieldNames::typeName)) {
-                                    if (auto* tok = tn->Get<Token>()) {
-                                        const auto& name = tok->GetString();
-                                        if (name == "float")
-                                            return {Value(static_cast<Float>(*d)), true};
-                                        if (name == "half")
-                                            return {Value(Half(static_cast<float>(*d))), true};
-                                    }
-                                }
-                            }
-                            return {std::move(*v), true};
-                        }
-                    }
+                // A value block on a spline masks the default and all
+                // weaker opinions at this time.
+                const auto* field = spec->GetField(FieldNames::spline);
+                if (const auto* curve = field ? field->Get<Spline>() : nullptr) {
+                    auto value = EvaluateSpline(*curve, queryTime);
+                    if (!value) return {};
+                    const auto type = GetTypeName();
+                    const double v = *value->Get<Double>();
+                    if (type.GetString() == "float") return {Value(static_cast<Float>(v)), true};
+                    if (type.GetString() == "half") return {Value(Half(static_cast<float>(v))), true};
+                    if (type.GetString() == "timecode")
+                        return {Value(v * entry.retiming.scale + entry.retiming.offset, nullptr), true};
+                    if (type.GetString() == "duration")
+                        return {Value(Value::DurationTag{}, v * entry.retiming.scale), true};
+                    return {std::move(*value), true};
                 }
                 auto* authored = spec->GetField(FieldNames::defaultValue);
                 if (authored) {
@@ -1363,7 +1344,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         ResolveAssetValue(copy, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         return {std::move(copy), true};
                     }
-                    return {*authored, true};
+                    return {RetimeValue(*authored, entry.retiming), true};
                 }
             }
 
@@ -1387,10 +1368,11 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                                                     stagePrimPath, queryTime,
                                                     *graph_->clipLayerCache);
                     if (v) {
+                        if (v->IsBlock()) return {};
                         if (v->GetTypeId() == TypeId::Asset && graph_->resolver) {
                             ResolveAssetValue(*v, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         }
-                        return {std::move(*v), true};
+                        return {RetimeValue(std::move(*v), entry.retiming), true};
                     }
                 }
             }
@@ -1563,7 +1545,7 @@ bool IsActiveValueEnabled(const Value* activeVal) {
     return true;
 }
 
-bool ApplyOrder(std::vector<Token>& childNames, const Value* orderField) {
+bool ApplyPropertyOrder(std::vector<Token>& childNames, const Value* orderField) {
     if (!orderField) return false;
     const auto* orderVec = orderField->Get<std::vector<std::string>>();
     if (!orderVec) return false;
@@ -1593,33 +1575,60 @@ void SortByPathElementOrder(std::vector<Token>& names) {
     std::sort(names.begin(), names.end(), PathElementTokenLess);
 }
 
+bool ApplyPrimOrder(std::vector<Token>& names, const Value* field) {
+    const auto* order = field ? field->Get<std::vector<std::string>>() : nullptr;
+    return order && detail::ApplyListOrder(names, *order);
+}
+
 bool SortAndApplyComposedPrimOrder(std::vector<Token>& childNames,
                                    const CompositionGraph* graph,
                                    const PrimIndex* primIndex,
                                    const Path& primPath,
                                    const Spec* fallbackSpec) {
-    bool applied = false;
-    if (graph && primIndex) {
-        for (auto it = primIndex->entries.rbegin();
-             it != primIndex->entries.rend(); ++it) {
-            const auto& entry = *it;
-            const Layer& layer = graph->GetLayer(entry.layerIndex);
-            Path sourcePath = entry.pathMapping->isIdentity ? primPath :
-                OpinionSourcePrimPath(entry, primPath);
-            if (sourcePath.IsEmpty()) continue;
-            const auto* spec = layer.GetPrimSpec(sourcePath);
-            if (!spec) continue;
-            applied = ApplyOrder(childNames,
-                                 spec->GetField(FieldNames::primOrder)) ||
-                      applied;
-        }
-        return applied;
+    if (!graph || (!primIndex && !primPath.IsAbsoluteRoot())) {
+        return ApplyPrimOrder(childNames,
+            fallbackSpec ? fallbackSpec->GetField(FieldNames::primOrder) : nullptr);
     }
 
-    return ApplyOrder(
-        childNames,
-        fallbackSpec ? fallbackSpec->GetField(FieldNames::primOrder) :
-                       nullptr);
+    auto visit = [&](auto&& apply) {
+        if (primPath.IsAbsoluteRoot()) {
+            for (size_t i = graph->arcOriginLayerCount; i-- > 0; ) {
+                const auto& layer = graph->GetLayer(i);
+                apply(layer, primPath, layer.GetLayerSpec().GetField(FieldNames::primOrder));
+            }
+            return;
+        }
+        for (auto it = primIndex->entries.rbegin(); it != primIndex->entries.rend(); ++it) {
+            const Layer& layer = graph->GetLayer(it->layerIndex);
+            Path source = it->pathMapping->isIdentity ? primPath :
+                OpinionSourcePrimPath(*it, primPath);
+            if (source.IsEmpty()) continue;
+            const auto* spec = layer.GetSpec(source);
+            if (spec) apply(layer, source, spec->GetField(FieldNames::primOrder));
+        }
+    };
+
+    bool hasOrder = false;
+    visit([&](const Layer&, const Path&, const Value* order) {
+        if (order) hasOrder = true;
+    });
+    if (!hasOrder) return false;
+
+    // A weaker reorder cannot move siblings added by stronger layers.
+    std::unordered_set<Token, Token::Hash> remaining(childNames.begin(), childNames.end());
+    std::vector<Token> result;
+    result.reserve(childNames.size());
+    visit([&](const Layer& layer, const Path& source, const Value* order) {
+        for (const auto& name : layer.GetChildNames(source)) {
+            if (remaining.erase(name)) result.push_back(name);
+        }
+        ApplyPrimOrder(result, order);
+    });
+    for (const auto& name : childNames) {
+        if (remaining.erase(name)) result.push_back(name);
+    }
+    childNames = std::move(result);
+    return true;
 }
 
 const Value* GetStrongestPropertyOrderField(const CompositionGraph* graph,
@@ -1642,7 +1651,7 @@ void SortAndApplyPropertyOrder(std::vector<Token>& names,
                                const Path& primPath,
                                const Spec* fallbackSpec) {
     SortByPathElementOrder(names);
-    ApplyOrder(names, GetStrongestPropertyOrderField(
+    ApplyPropertyOrder(names, GetStrongestPropertyOrderField(
         graph, primIndex, primPath, fallbackSpec));
 }
 
@@ -1714,7 +1723,8 @@ bool PrimAndAncestorsAreActive(const CompositionGraph* graph,
     return true;
 }
 
-bool PrimAndAncestorsAreDefined(const CompositionGraph* graph,
+bool PrimAndAncestorsAreDefined(const Stage* stage,
+                                const CompositionGraph* graph,
                                 const PrimIndex* primIndex,
                                 const Path& primPath,
                                 const Spec* fallbackSpec) {
@@ -1729,7 +1739,10 @@ bool PrimAndAncestorsAreDefined(const CompositionGraph* graph,
             (path == primPath) ? primIndex : graph->GetPrimIndex(path);
         const Spec* specFallback = (path == primPath) ? fallbackSpec : nullptr;
         Specifier spec = GetComposedSpecifier(graph, idx, path, specFallback);
-        if (!IsDefiningSpecifier(spec)) return false;
+        // A prototype root is created by the stage. Its source can be
+        // an over with no defining opinion, as in a flattened layer.
+        if (!IsDefiningSpecifier(spec))
+            return stage && stage->IsPrototypeRoot(path);
         path = path.GetParentPath();
     }
     return true;
@@ -2065,7 +2078,7 @@ std::optional<Value> UsdPrim::GetPrimMetadata(const Token& fieldName) const {
 bool UsdPrim::IsDefined() const {
     // Stage Population: a prim is defined when its resolved specifier and
     // every ancestor's resolved specifier are defining (def or class).
-    return PrimAndAncestorsAreDefined(graph_, primIndex_, path_, spec_);
+    return PrimAndAncestorsAreDefined(stage_, graph_, primIndex_, path_, spec_);
 }
 
 bool UsdPrim::IsAbstract() const {
@@ -2170,7 +2183,8 @@ UsdPrim UsdPrim::GetChild(const Token& name) const {
                               FieldNames::active);
         if (!IsActiveValueEnabled(activeVal)) return {};
 
-        return UsdPrim(childPath, name, strongestSpec, graph_, childIdx, layerIndex_, stage_);
+        return UsdPrim(childPath, name, strongestSpec, graph_, childIdx,
+                       IsInstance() ? kNoLayer : layerIndex_, stage_);
     }
 
     const auto* childSpec = GetLayer().GetPrimSpec(childPath);
@@ -2451,6 +2465,7 @@ std::vector<Token> UsdPrim::GetAuthoredAttributeNames() const {
         appendUniqueRange(GetLayer().GetAttributeNames(path_));
     }
 
+    SortAndApplyPropertyOrder(names, graph_, primIndex_, path_, spec_);
     return names;
 }
 
@@ -2674,7 +2689,7 @@ Token UsdPrim::GetVariantSelection(const Token& setName) const {
 bool UsdPrim::SetVariantSelection(const Token& setName,
                                    const Token& variantName,
                                    size_t layerIndex) {
-    if (!graph_) return false;
+    if (!graph_ || layerIndex_ == kNoLayer) return false;
     if (layerIndex >= graph_->GetNumLayers()) return false;
 
     Layer& layer = graph_->GetMutableLayer(layerIndex);
@@ -2791,7 +2806,7 @@ Stage Stage::CreateInMemory() {
 }
 
 UsdPrim Stage::DefinePrim(const Path& path, const Token& typeName) {
-    if (!valid_ || path.IsEmpty()) return {};
+    if (!CanAuthorPrim(path)) return {};
 
     Layer& rootLayer = graph_.GetRootLayer();
     const auto& elems = GetCachedPathElements(path);
@@ -2855,7 +2870,7 @@ UsdPrim Stage::DefinePrim(const Path& path, const Token& typeName) {
     const Spec* spec = rootLayer.GetPrimSpec(path);
     if (!idx || !spec) return {};
     if (!PopulationMaskIncludes(path)) return {};
-    return UsdPrim(path, path.GetName(), spec, &graph_, idx, size_t(0));
+    return UsdPrim(path, path.GetName(), spec, &graph_, idx, size_t(0), this);
 }
 
 bool Stage::Recompose() {
@@ -2937,9 +2952,13 @@ struct InstancingKey {
     struct Entry {
         std::string layerPath;   // layer source file path (stable across duplicate loads)
         Path        sourcePath;  // pool-interned prim path; pointer-compare equality
+        ArcType     arcType;
+        Retiming    retiming;
 
         bool operator==(const Entry& o) const {
-            return layerPath == o.layerPath && sourcePath == o.sourcePath;
+            return layerPath == o.layerPath && sourcePath == o.sourcePath &&
+                   arcType == o.arcType && retiming.offset == o.retiming.offset &&
+                   retiming.scale == o.retiming.scale;
         }
     };
 
@@ -2956,6 +2975,9 @@ struct InstancingKey {
             for (const auto& e : k.entries) {
                 h ^= std::hash<std::string>()(e.layerPath) + 0x9e3779b9 + (h << 6) + (h >> 2);
                 h ^= Path::Hash{}(e.sourcePath) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= std::hash<ArcType>{}(e.arcType) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= std::hash<double>{}(e.retiming.offset) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= std::hash<double>{}(e.retiming.scale) + 0x9e3779b9 + (h << 6) + (h >> 2);
             }
             return h;
         }
@@ -3014,7 +3036,7 @@ InstancingKey MakeInstancingKey(const PrimIndex* primIndex, const Path& primPath
         Path sourcePath = entry.pathMapping->isIdentity ? primPath :
             OpinionSourcePrimPath(entry, primPath);
         const std::string& layerPath = graph.layerPaths[entry.layerIndex];
-        key.entries.push_back({layerPath, sourcePath});
+        key.entries.push_back({layerPath, sourcePath, entry.arcType, entry.retiming});
         key.empty = false;
     }
     return key;
@@ -3259,12 +3281,35 @@ bool UsdPrim::IsCollectionMember(const Token& instanceName,
     return std::find(members.begin(), members.end(), path) != members.end();
 }
 
-bool Stage::IsInPrototypeNamespace(const Path& path) const {
-    if (path.IsEmpty()) return false;
-    for (const auto& protoRoot : prototypeRoots_) {
-        if (IsAncestorOrEqual(protoRoot, path)) return true;
+static Path RootPrimPath(const Path& path) {
+    Path root = path.GetPrimPath();
+    while (!root.IsEmpty() && !root.IsAbsoluteRoot()) {
+        Path parent = root.GetParentPath();
+        if (parent.IsAbsoluteRoot()) return root;
+        root = parent;
     }
-    return false;
+    return {};
+}
+
+bool Stage::IsInPrototypeNamespace(const Path& path) const {
+    return !prototypeRoots_.empty() && prototypeRoots_.count(RootPrimPath(path)) != 0;
+}
+
+bool Stage::CanAuthorPrim(const Path& path) const {
+    if (!valid_ || path.IsEmpty() || path.IsAbsoluteRoot() || path.HasProperty())
+        return false;
+    // DefinePrim adds no composition arcs. Use the existing instance index
+    // here so that a series of definitions can still defer population.
+    if (prototypeRoots_.empty()) return true;
+    if (IsInPrototypeNamespace(path)) return false;
+    for (Path p = path.GetParentPath(); !p.IsEmpty() && !p.IsAbsoluteRoot();
+         p = p.GetParentPath()) {
+        if (instanceToPrototype_.count(p)) return false;
+        Path representative = graph_.GetInstanceRepresentative(p);
+        if (!representative.IsEmpty() && instanceToPrototype_.count(representative))
+            return false;
+    }
+    return true;
 }
 
 bool Stage::PopulationMaskIncludes(const Path& path) const {
@@ -3392,13 +3437,6 @@ void Stage::BuildPrototypeSubtreeImpl(const Path& protoPath,
         Path instanceChildPath = instancePath.AppendChild(childName);
         Path protoChildPath = protoPath.AppendChild(childName);
 
-        const PrimIndex* childIdx = graph_.GetPrimIndex(instanceChildPath);
-        if (!childIdx || childIdx->entries.empty()) continue;
-
-        if (!BuildFilteredPrimIndex(graph_, childIdx,
-                                     origInstancePath, origProtoPath, protoChildPath))
-            continue;
-
         BuildPrototypeSubtreeImpl(protoChildPath, instanceChildPath,
                                    origInstancePath, origProtoPath);
     }
@@ -3444,7 +3482,7 @@ void Stage::Populate() {
         !hasLayerStackRelocates;
 
     // Build a depth-first traversal of populated prims
-    auto traverse = [&](auto&& self, const Path& parentPath) -> void {
+    auto traverse = [&](auto&& self, const Path& parentPath, bool inPrototype) -> void {
         // O(1) lookup of direct child prim names from the composed index
         auto tChild0 = timing ? now() : std::chrono::steady_clock::time_point{};
         auto indexedChildren = graph_.GetComposedChildren(parentPath);
@@ -3496,7 +3534,7 @@ void Stage::Populate() {
                 populatedPrims_.push_back({childPath, nullptr, 0, Path()});
                 if (timing) addNs(ns_push, tPush0, now());
                 if (!useIndexedChildHasChildren || indexedChildHasChildren[childI])
-                    self(self, childPath);
+                    self(self, childPath, inPrototype);
                 continue;
             }
 
@@ -3554,6 +3592,14 @@ void Stage::Populate() {
             if (!IsActiveValueEnabled(activeVal)) continue;
 
             // Instanceable (spec Section 11.3): default false.
+            // Nested instances participate in prototype navigation only.
+            auto recordPrim = [&] {
+                if (!inPrototype) {
+                    populatedPrims_.push_back(
+                        {childPath, childIdx, strongestLayerIndex, strongestSourcePath});
+                }
+            };
+
             bool instanceable = false;
             if (instVal) {
                 if (auto* b = instVal->Get<bool>()) instanceable = *b;
@@ -3568,20 +3614,12 @@ void Stage::Populate() {
                 if (!representative.IsEmpty()) {
                     auto protoIt = instanceToPrototype_.find(representative);
                     if (protoIt != instanceToPrototype_.end()) {
-                        // Copy out before the [] inserts below — those may grow
-                        // instanceToPrototype_ and invalidate `protoIt` under
-                        // any flat hash map (incl. ankerl::unordered_dense's
-                        // non-segmented variants if we ever switch). Cheap
-                        // pointer-handle copy; safer pattern with flat maps.
-                        Path protoPath = protoIt->second;
                         if (timing) {
                             protosReused++;
                             representativeReused++;
                             addNs(ns_rep_lookup, tRep0, now());
                         }
-                        populatedPrims_.push_back(
-                            {childPath, childIdx, strongestLayerIndex,
-                             strongestSourcePath});
+                        recordPrim();
                         if (timing) addNs(ns_instancing, tInst0, now());
                         continue;
                     }
@@ -3599,8 +3637,11 @@ void Stage::Populate() {
                     if (it == keyToPrototype.end()) {
                         if (timing) protosCreated++;
                         // First instance with this key — create prototype
-                        Token protoName("__Prototype_" + std::to_string(prototypeCounter++));
-                        Path protoPath = Path::AbsoluteRoot().AppendChild(protoName);
+                        Path protoPath;
+                        do {
+                            Token name("__Prototype_" + std::to_string(prototypeCounter++));
+                            protoPath = Path::AbsoluteRoot().AppendChild(name);
+                        } while (graph_.GetPrimIndex(protoPath));
                         prototypePaths_.push_back(protoPath);
                         prototypeRoots_.insert(protoPath);
                         keyToPrototype[key] = protoPath;
@@ -3617,9 +3658,7 @@ void Stage::Populate() {
                     }
 
                     // Add instance to populated prims but do NOT recurse into children
-                    populatedPrims_.push_back(
-                        {childPath, childIdx, strongestLayerIndex,
-                         strongestSourcePath});
+                    recordPrim();
                     if (timing) addNs(ns_instancing, tInst0, now());
                     continue;
                 }
@@ -3627,15 +3666,20 @@ void Stage::Populate() {
             if (timing) addNs(ns_instancing, tInst0, now());
 
             auto tPush0 = timing ? now() : std::chrono::steady_clock::time_point{};
-            populatedPrims_.push_back(
-                {childPath, childIdx, strongestLayerIndex, strongestSourcePath});
+            recordPrim();
             if (timing) addNs(ns_push, tPush0, now());
             if (!useIndexedChildHasChildren || indexedChildHasChildren[childI])
-                self(self, childPath);
+                self(self, childPath, inPrototype);
         }
     };
 
-    traverse(traverse, Path::AbsoluteRoot());
+    traverse(traverse, Path::AbsoluteRoot(), false);
+    // Walking a prototype may discover further instances. Copy its path
+    // because registering a nested prototype can grow prototypePaths_.
+    for (size_t i = 0; i < prototypePaths_.size(); ++i) {
+        const Path path = prototypePaths_[i];
+        traverse(traverse, path, true);
+    }
     populateDirty_ = false;
 
     if (timing) {
@@ -3701,6 +3745,13 @@ void Stage::EnsurePrototypeInstanceIndex() const {
             if (protoPath.IsEmpty()) continue;
             prototypeToInstances_[protoPath].push_back(record.path);
         }
+        std::vector<Path> nested;
+        for (const auto& [path, prototype] : instanceToPrototype_) {
+            if (IsInPrototypeNamespace(path)) nested.push_back(path);
+        }
+        std::sort(nested.begin(), nested.end());
+        for (const auto& path : nested)
+            prototypeToInstances_[GetPrototypePath(path)].push_back(path);
     }
     prototypeToInstancesDirty_ = false;
 }
@@ -3731,13 +3782,14 @@ UsdPrim Stage::GetPrimAtPath(const Path& path) const {
     const Spec* strongestSpec = GetStrongestPrimSpec(&graph_, idx, path);
     if (!strongestSpec) return {};
 
-    if (!PrimAndAncestorsAreDefined(&graph_, idx, path, strongestSpec))
+    if (!PrimAndAncestorsAreDefined(this, &graph_, idx, path, strongestSpec))
         return {};
     if (!PrimAndAncestorsAreActive(&graph_, idx, path, strongestSpec))
         return {};
 
     return UsdPrim(path, path.GetName(), strongestSpec,
-                   &self->graph_, idx, size_t(0), this);
+                   &self->graph_, idx, CanAuthorPrim(path) ? 0 : UsdPrim::kNoLayer,
+                   this);
 }
 
 bool Stage::HasPrimAtPath(const Path& path) const {
@@ -3745,10 +3797,19 @@ bool Stage::HasPrimAtPath(const Path& path) const {
 }
 
 std::vector<UsdPrim> Stage::Traverse() const {
+    return TraverseImpl(false);
+}
+
+std::vector<UsdPrim> Stage::TraverseIncludingClasses() const {
+    return TraverseImpl(true);
+}
+
+std::vector<UsdPrim> Stage::TraverseImpl(bool includeClasses) const {
     EnsurePopulated();
     if (AttrTimingEnabled()) g_attrStats.reset();
     auto* self = const_cast<Stage*>(this);
     std::vector<UsdPrim> result;
+    std::vector<Path> abstractBranch;
     result.reserve(populatedPrims_.size());
     for (const auto& record : populatedPrims_) {
         const Path& path = record.path;
@@ -3771,9 +3832,22 @@ std::vector<UsdPrim> Stage::Traverse() const {
             strongestSpec = GetStrongestPrimSpec(&graph_, idx, path);
         }
         if (strongestSpec) {
+            // Population is depth first. Track only the current abstract
+            // branch instead of walking every ancestor of every prim.
+            if (!includeClasses) {
+                if (!abstractBranch.empty()) {
+                    const Path parent = path.GetParentPath();
+                    while (!abstractBranch.empty() && abstractBranch.back() != parent)
+                        abstractBranch.pop_back();
+                }
+                if (!abstractBranch.empty() ||
+                    GetComposedSpecifier(&graph_, idx, path, strongestSpec) == Specifier::Class) {
+                    abstractBranch.push_back(path);
+                    continue;
+                }
+            }
             result.emplace_back(path, path.GetName(), strongestSpec,
-                               &self->graph_, idx, record.strongestLayerIndex,
-                               this);
+                               &self->graph_, idx, size_t(0), this);
         }
     }
     return result;
@@ -3804,7 +3878,8 @@ static bool IsCompositionField(const std::string& name) {
     return name == "references" || name == "payload"
         || name == "inheritPaths" || name == "specializes"
         || name == "subLayers" || name == "subLayerOffsets"
-        || name == "layerRelocates";
+        || name == "layerRelocates" || name == "variantSelection"
+        || name == "variantSetNames";
 }
 
 // Fields that are structural ordering hints — rebuilt by flatten.
@@ -3820,12 +3895,6 @@ static bool IsSampledLayerValueSourcePrimField(const std::string& name) {
 
 static double ForwardRetimedTime(double time, const Retiming& retiming) {
     return time * retiming.scale + retiming.offset;
-}
-
-static std::string FlattenTimeKey(double time) {
-    std::ostringstream oss;
-    oss << time;
-    return oss.str();
 }
 
 static std::vector<double> SortUniqueSampleTimes(std::vector<double> times) {
@@ -3900,12 +3969,53 @@ static void CollectClipSampleTimes(const CompositionGraph& graph,
     }
 }
 
-static std::vector<double> CollectFlattenSampleTimes(
+static Spline RetimeSpline(Spline curve, const Retiming& timing, const Token& type) {
+    if (timing.scale == 1.0 && timing.offset == 0.0) return curve;
+    const bool absolute = type.GetString() == "timecode";
+    const bool timeValued = absolute || type.GetString() == "duration";
+    auto value = [&](double v) {
+        return absolute ? ForwardRetimedTime(v, timing) : v * timing.scale;
+    };
+    for (auto& knot : curve.knots) {
+        knot.time = ForwardRetimedTime(knot.time, timing);
+        knot.preTangentWidth *= timing.scale;
+        knot.postTangentWidth *= timing.scale;
+        if (timeValued) {
+            knot.value = value(knot.value);
+            knot.preValue = value(knot.preValue);
+        } else {
+            knot.preTangentSlope /= timing.scale;
+            knot.postTangentSlope /= timing.scale;
+        }
+    }
+    if (!timeValued) {
+        curve.preExtrapolationSlope /= timing.scale;
+        curve.postExtrapolationSlope /= timing.scale;
+    }
+    if (curve.preLoopBoundary)
+        curve.preLoopBoundary = ForwardRetimedTime(*curve.preLoopBoundary, timing);
+    if (curve.postLoopBoundary)
+        curve.postLoopBoundary = ForwardRetimedTime(*curve.postLoopBoundary, timing);
+    auto& loop = curve.loopParameters;
+    if (loop.protoStart < loop.protoEnd) {
+        loop.protoStart = ForwardRetimedTime(loop.protoStart, timing);
+        loop.protoEnd = ForwardRetimedTime(loop.protoEnd, timing);
+        if (timeValued) loop.valueOffset *= timing.scale;
+    }
+    return curve;
+}
+
+static Dictionary FlattenTimeSamples(
         const CompositionGraph& graph,
         const PrimIndex* primIdx,
-        const Path& attrPath) {
+        const Path& attrPath,
+        const UsdAttribute& attr,
+        const AssetResolver& resolver,
+        Spec* keepSpline) {
+    if (!primIdx) return {};
     std::vector<double> times;
-    if (!primIdx) return times;
+    Dictionary result;
+    bool strongerValue = false;
 
     for (const auto& entry : primIdx->entries) {
         const Layer& layer = graph.GetLayer(entry.layerIndex);
@@ -3913,23 +4023,66 @@ static std::vector<double> CollectFlattenSampleTimes(
         if (sourcePath.IsEmpty()) continue;
 
         if (const auto* spec = layer.GetAttributeSpec(sourcePath)) {
+            // When the strongest source is authored samples, copy them
+            // directly. Resolving each value would lose blocks and sort the
+            // whole time map again for each sample.
+            if (!strongerValue && times.empty()) {
+                const auto* field = spec->GetField(FieldNames::timeSamples);
+                const auto* values = field ? field->Get<Dictionary>() : nullptr;
+                if (values && !values->empty()) {
+                    result = RemapTimeSamples(*values, entry.retiming);
+                    ResolveAssetValuesInDict(result, graph.layerPaths[entry.layerIndex],
+                                             resolver);
+                }
+                // Keep a resolved curve only if no stronger samples,
+                // default or clip already supplies this attribute.
+                if (keepSpline && result.empty() && entry.retiming.scale > 0.0) {
+                    const auto* field = spec->GetField(FieldNames::spline);
+                    const auto* curve = field ? field->Get<Spline>() : nullptr;
+                    if (curve) {
+                        keepSpline->SetField(FieldNames::spline,
+                            Value(RetimeSpline(*curve, entry.retiming, attr.GetTypeName())));
+                        return {};
+                    }
+                }
+                strongerValue = spec->HasField(FieldNames::defaultValue);
+                if (keepSpline && (strongerValue || !result.empty())) return result;
+            }
             CollectTimeSampleTimes(*spec, entry.retiming, times);
             CollectSplineKnotTimes(*spec, entry.retiming, times);
         }
 
         if (const auto* primSpec = layer.GetPrimSpec(sourcePath.GetPrimPath())) {
+            if (keepSpline) {
+                auto keys = ClipTimes(graph, entry, *primSpec, sourcePath);
+                if (keys.empty()) continue;
+                for (double t : keys) {
+                    auto sample = attr.Get(UsdTimeCode(t));
+                    result[TimeSampleKey(t)] = sample.found ? std::move(sample.value)
+                                                           : Value(ValueBlock{});
+                }
+                return result;
+            }
             CollectClipSampleTimes(graph, *primSpec, entry, times);
         }
     }
 
-    return SortUniqueSampleTimes(std::move(times));
+    // Keep the existing bake policy for additional clip and spline times.
+    for (double t : SortUniqueSampleTimes(std::move(times))) {
+        auto key = TimeSampleKey(t);
+        if (result.count(key)) continue;
+        auto resolved = attr.Get(UsdTimeCode(t));
+        if (resolved.found) result[std::move(key)] = std::move(resolved.value);
+    }
+    return result;
 }
 
 static std::optional<Value> ResolveFlattenDefaultValue(
         const CompositionGraph& graph,
         const PrimIndex* primIdx,
         const Path& attrPath,
-        const UsdAttribute& attr) {
+        const UsdAttribute& attr,
+        const AssetResolver& resolver) {
     if (primIdx) {
         for (const auto& entry : primIdx->entries) {
             const Layer& layer = graph.GetLayer(entry.layerIndex);
@@ -3940,16 +4093,10 @@ static std::optional<Value> ResolveFlattenDefaultValue(
 
             const auto* authored = spec->GetField(FieldNames::defaultValue);
             if (!authored) continue;
-            if (authored->IsBlock()) {
-                if (const auto* fallback = attr.GetFallback())
-                    return *fallback;
-                return std::nullopt;
-            }
-
-            Value copy = *authored;
-            if (graph.resolver) {
+            Value copy = RetimeValue(*authored, entry.retiming);
+            if (resolver) {
                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                        graph.resolver);
+                                        resolver);
             }
             return copy;
         }
@@ -3960,12 +4107,41 @@ static std::optional<Value> ResolveFlattenDefaultValue(
     return std::nullopt;
 }
 
-Layer FlattenStage(const Stage& stage) {
+// Keep one copy of each shared subtree. A prototype's root opinions are
+// already composed onto its instances, so only its children belong here.
+static void CollectPrototypeChildren(const UsdPrim& parent, std::vector<UsdPrim>& prims) {
+    for (const auto& child : parent.GetChildren()) {
+        prims.push_back(child);
+        if (!child.IsInstance()) CollectPrototypeChildren(child, prims);
+    }
+}
+
+// Map paths in prototype space to the hidden roots in the output layer.
+// A connection may name a property on a prim in the same subtree.
+static Path FlattenedPath(const Path& path, const PathMap<Path>& roots) {
+    if (roots.empty()) return path;
+    const Path root = RootPrimPath(path);
+    auto it = roots.find(root);
+    if (it == roots.end()) return path;
+    Path prim = RemapRoot(path.GetPrimPath(), root, it->second);
+    return path.IsPropertyPath() ? prim.AppendProperty(path.GetPropertyName()) : prim;
+}
+
+static Layer FlattenStageImpl(const Stage& stage, bool keepSplines) {
     Layer flat;
 
     if (!stage.IsValid()) return flat;
 
     const auto& graph = stage.GetGraph();
+    // A live lookup can decode a local file URI to a filesystem path.
+    // Save the original identifier when it already has a scheme. A host
+    // supplying its own resolver still controls all asset rewrites.
+    const AssetResolver anchorRelative = [](const std::string& anchor, const std::string& id) {
+        return detail::HasUriSchemePrefix(id) ? id : DefaultResolve(anchor, id);
+    };
+    const auto* fn = graph.resolver.target<decltype(&DefaultResolve)>();
+    const AssetResolver& resolver = fn && *fn == &DefaultResolve
+        ? anchorRelative : graph.resolver;
 
     // Copy resolved root layer metadata, stripping composition arcs.
     // For in-memory stages the composedLayerSpec may be empty, so also
@@ -3988,8 +4164,25 @@ Layer FlattenStage(const Stage& stage) {
         flat.GetLayerSpec() = std::move(layerSpec);
     }
 
-    // Walk all populated prims
-    auto prims = stage.Traverse();
+    // Traversal stops at each instance. Save its prototype under an over
+    // so the shared geometry does not become a second visible object.
+    auto prims = stage.TraverseIncludingClasses();
+    PathMap<Path> roots;
+    size_t nextRoot = 1;
+    for (const Path& path : stage.GetPrototypePaths()) {
+        Path output;
+        do {
+            Token name("Flattened_Prototype_" + std::to_string(nextRoot++));
+            output = Path::AbsoluteRoot().AppendChild(name);
+        } while (graph.GetPrimIndex(output));
+
+        Spec source(SpecType::Prim);
+        source.SetSpecifier(Specifier::Over);
+        flat.SetSpec(output, std::move(source));
+        roots.emplace(path, output);
+        CollectPrototypeChildren(stage.GetPrimAtPath(path), prims);
+    }
+
     for (const auto& prim : prims) {
         Path primPath = prim.GetPath();
         const PrimIndex* primIdx = graph.GetPrimIndex(primPath);
@@ -4030,7 +4223,7 @@ Layer FlattenStage(const Stage& stage) {
             const auto* desc = FieldRegistry::Instance().Find(Token(name));
             if (desc && desc->type == TypeId::Dictionary) {
                 auto combined = ResolveDictionaryField(
-                    &graph, primIdx, primPath, Token(name), graph.resolver);
+                    &graph, primIdx, primPath, Token(name), resolver);
                 if (combined)
                     flatPrimSpec.SetField(Token(name), std::move(*combined));
                 continue;
@@ -4070,10 +4263,10 @@ Layer FlattenStage(const Stage& stage) {
                 const auto* val = spec->GetField(Token(name));
                 if (!val) continue;
                 // Resolve asset path values in metadata (spec §5).
-                if (graph.resolver && val->GetTypeId() == TypeId::Asset) {
+                if (resolver && val->GetTypeId() == TypeId::Asset) {
                     Value copy = *val;
                     ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                            graph.resolver);
+                                            resolver);
                     flatPrimSpec.SetField(Token(name), std::move(copy));
                 } else {
                     flatPrimSpec.SetField(Token(name), *val);
@@ -4081,7 +4274,17 @@ Layer FlattenStage(const Stage& stage) {
                 break;
             }
         }
-        flat.SetSpec(primPath, std::move(flatPrimSpec));
+        if (!roots.empty()) {
+            auto it = roots.find(stage.GetPrototypePath(primPath));
+            if (it != roots.end()) {
+                Reference ref;
+                ref.primPath = it->second;
+                flatPrimSpec.SetField(FieldNames::references,
+                    Value(ListOp<Reference>::CreateExplicit({ref})));
+            }
+        }
+        const Path output = FlattenedPath(primPath, roots);
+        flat.SetSpec(output, std::move(flatPrimSpec));
 
         // Flatten each property (only those authored in at least one layer)
         UsdPrim valuePrim = stage.GetPrimAtPath(primPath);
@@ -4121,12 +4324,12 @@ Layer FlattenStage(const Stage& stage) {
                             continue;
                         if (!flatRelSpec.HasField(Token(name))) {
                             // Resolve asset path values in relationship metadata (spec §5)
-                            if (graph.resolver &&
+                            if (resolver &&
                                 (val.GetTypeId() == TypeId::Asset ||
                                  val.GetTypeId() == TypeId::Dictionary)) {
                                 Value copy = val;
                                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                                        graph.resolver);
+                                                        resolver);
                                 flatRelSpec.SetField(Token(name), std::move(copy));
                             } else {
                                 flatRelSpec.SetField(Token(name), val);
@@ -4136,11 +4339,13 @@ Layer FlattenStage(const Stage& stage) {
                 }
                 auto targets = prim.GetRelationship(propName).GetTargets();
                 if (!targets.empty()) {
+                    for (auto& target : targets)
+                        target = FlattenedPath(target, roots);
                     flatRelSpec.SetField(
                         FieldNames::targetPaths,
                         Value(ListOp<Path>::CreateExplicit(std::move(targets))));
                 }
-                flat.SetSpec(propPath, std::move(flatRelSpec));
+                flat.SetSpec(output.AppendProperty(propName), std::move(flatRelSpec));
             } else {
                 // Flatten attribute: emit the sampled value artifact. The
                 // dynamic value fields are resolved below rather than copied.
@@ -4167,12 +4372,12 @@ Layer FlattenStage(const Stage& stage) {
                             continue;
                         if (!flatAttrSpec.HasField(Token(name))) {
                             // Resolve asset path values in attribute fields (spec §2/§5)
-                            if (graph.resolver &&
+                            if (resolver &&
                                 (val.GetTypeId() == TypeId::Asset ||
                                  val.GetTypeId() == TypeId::Dictionary)) {
                                 Value copy = val;
                                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                                        graph.resolver);
+                                                        resolver);
                                 flatAttrSpec.SetField(Token(name), std::move(copy));
                             } else {
                                 flatAttrSpec.SetField(Token(name), val);
@@ -4184,38 +4389,57 @@ Layer FlattenStage(const Stage& stage) {
                 auto attr = valuePrim.IsValid()
                     ? valuePrim.GetAttribute(propName)
                     : prim.GetAttribute(propName);
-                if (auto def = ResolveFlattenDefaultValue(graph, primIdx, propPath, attr)) {
+                if (auto def = ResolveFlattenDefaultValue(graph, primIdx, propPath, attr, resolver)) {
                     flatAttrSpec.SetField(FieldNames::defaultValue, std::move(*def));
                 }
 
-                auto sampleTimes = CollectFlattenSampleTimes(graph, primIdx, propPath);
-                if (!sampleTimes.empty()) {
-                    Dictionary sampled;
-                    for (double t : sampleTimes) {
-                        auto resolved = attr.Get(UsdTimeCode(t));
-                        if (!resolved.found || resolved.value.IsBlock()) continue;
-                        sampled[FlattenTimeKey(t)] = std::move(resolved.value);
-                    }
-                    if (!sampled.empty()) {
-                        flatAttrSpec.SetField(FieldNames::timeSamples,
-                                              Value(std::move(sampled)));
-                    }
+                auto samples = FlattenTimeSamples(graph, primIdx, propPath, attr,
+                    resolver, keepSplines ? &flatAttrSpec : nullptr);
+                if (!samples.empty()) {
+                    flatAttrSpec.SetField(FieldNames::timeSamples, Value(std::move(samples)));
                 }
 
                 auto connections = attr.GetConnections();
                 if (!connections.empty()) {
+                    for (auto& connection : connections)
+                        connection = FlattenedPath(connection, roots);
                     flatAttrSpec.SetField(
                         FieldNames::connectionPaths,
                         Value(ListOp<Path>::CreateExplicit(
                             std::move(connections))));
                 }
 
-                flat.SetSpec(propPath, std::move(flatAttrSpec));
+                flat.SetSpec(output.AppendProperty(propName), std::move(flatAttrSpec));
             }
         }
     }
 
     return flat;
+}
+
+Layer FlattenStage(const Stage& stage) {
+    return FlattenStageImpl(stage, false);
+}
+
+void detail::RemapLayerAssets(Layer& layer, const AssetResolver& rewrite) {
+    auto remap = [&](Spec& spec) {
+        for (const auto& [name, value] : spec.GetFields()) {
+            if (value.GetTypeId() != TypeId::Asset && value.GetTypeId() != TypeId::Dictionary)
+                continue;
+            Value copy = value;
+            if (ResolveAssetValueOrDict(copy, {}, rewrite))
+                spec.SetField(name, std::move(copy));
+        }
+    };
+    remap(layer.GetLayerSpec());
+    for (const auto& path : layer.GetSpecPaths()) {
+        if (auto* spec = layer.GetSpec(path))
+            remap(*spec);
+    }
+}
+
+Layer FlattenStageForExport(const Stage& stage) {
+    return FlattenStageImpl(stage, true);
 }
 
 } // namespace nanousd

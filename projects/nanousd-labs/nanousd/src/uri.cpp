@@ -59,6 +59,13 @@ bool IsDigit(char c) {
     return std::isdigit(uc) != 0;
 }
 
+int FromHex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
 bool IsHex(char c) {
     unsigned char uc = static_cast<unsigned char>(c);
     return std::isxdigit(uc) != 0;
@@ -395,6 +402,42 @@ std::string MergePaths(const UriReference& base, std::string_view referencePath)
 }
 
 } // namespace
+
+std::string DecodeFileUriPath(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size()) {
+            int hi = FromHex(text[i + 1]);
+            int lo = FromHex(text[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                // Decoding a NUL truncates a native filename. A slash or
+                // backslash could turn one component into a different path.
+                const char c = static_cast<char>((hi << 4) | lo);
+                if (c == '\0' || c == '/' || c == '\\')
+                    out.append(text.substr(i, 3));
+                else
+                    out.push_back(c);
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+std::optional<std::string> TryLocalFileUriPath(const UriReference& uri) {
+    if (!uri.scheme || !IsFileScheme(*uri.scheme) || uri.query || uri.fragment)
+        return std::nullopt;
+    if (uri.authority && !uri.authority->empty() &&
+        ToLowerAscii(*uri.authority) != "localhost")
+        return std::nullopt;
+    std::string path = DecodeFileUriPath(uri.path);
+    if (path.size() >= 3 && path[0] == '/' && IsAlpha(path[1]) && path[2] == ':')
+        path.erase(path.begin());
+    return path;
+}
 
 // Parse URI components in dependency order: fragment, query, scheme,
 // authority, then path. A colon only starts a scheme when the preceding text is

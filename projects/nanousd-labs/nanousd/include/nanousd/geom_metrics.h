@@ -16,7 +16,7 @@ namespace nanousd {
 // core Spec/Stage classes.
 //
 // The underlying data is stored as generic fields on the layer
-// spec and parsed by the generic metadata fallback path.
+// spec. The up axis is a token. Older layers can carry a string.
 // ============================================================
 
 namespace GeomTokens {
@@ -34,6 +34,15 @@ namespace detail {
         if (auto* i = v->Get<Int>()) return static_cast<double>(*i);
         if (auto* f = v->Get<Float>()) return static_cast<double>(*f);
         return fallback;
+    }
+
+    inline Token LayerUpAxis(const Spec& spec) {
+        const auto* value = spec.GetField(GeomTokens::upAxis);
+        if (value) {
+            if (auto* axis = value->Get<Token>()) return *axis;
+            if (auto* text = value->Get<String>()) return Token(*text);
+        }
+        return Token("Y");
     }
 }
 
@@ -64,8 +73,7 @@ inline bool HasMetersPerUnit(const Stage& stage) {
 // --- upAxis ---
 
 inline Token GetUpAxis(const Layer& layer) {
-    auto val = layer.GetLayerSpec().GetFields().GetAs<String>(GeomTokens::upAxis);
-    return val ? Token(*val) : Token("Y");
+    return detail::LayerUpAxis(layer.GetLayerSpec());
 }
 
 inline bool HasUpAxis(const Layer& layer) {
@@ -73,12 +81,11 @@ inline bool HasUpAxis(const Layer& layer) {
 }
 
 inline void SetUpAxis(Layer& layer, const Token& t) {
-    layer.GetLayerSpec().SetField(GeomTokens::upAxis, Value(t.GetString()));
+    layer.GetLayerSpec().SetField(GeomTokens::upAxis, Value(t));
 }
 
 inline Token GetUpAxis(const Stage& stage) {
-    auto val = stage.GetComposedLayerSpec().GetFields().GetAs<String>(GeomTokens::upAxis);
-    return val ? Token(*val) : Token("Y");
+    return detail::LayerUpAxis(stage.GetComposedLayerSpec());
 }
 
 inline bool HasUpAxis(const Stage& stage) {

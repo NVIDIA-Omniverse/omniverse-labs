@@ -149,6 +149,8 @@ struct LoopParameters {
     double valueOffset = 0.0;
 };
 
+enum class TangentAlgorithm : uint8_t { None, Custom, AutoEase };
+
 struct SplineKnot {
     double time = 0.0;
     double preTangentSlope = 0.0;
@@ -158,6 +160,12 @@ struct SplineKnot {
     InterpolationMode nextInterpolationMode = InterpolationMode::Held;
     double value = 0.0;
     double preValue = 0.0;
+    TangentAlgorithm preAlgorithm = TangentAlgorithm::None;
+    TangentAlgorithm postAlgorithm = TangentAlgorithm::None;
+    bool dualValued = false;
+    std::shared_ptr<const Dictionary> customData;
+
+    bool IsDual() const { return dualValued || preValue != value; }
 };
 
 struct Spline {
@@ -168,6 +176,16 @@ struct Spline {
     double postExtrapolationSlope = 0.0;
     LoopParameters loopParameters;
     std::vector<SplineKnot> knots;
+    std::optional<double> preLoopBoundary;
+    std::optional<double> postLoopBoundary;
+
+    bool HasTangentAlgorithms() const {
+        for (const auto& k : knots) {
+            if (k.preAlgorithm != TangentAlgorithm::None ||
+                k.postAlgorithm != TangentAlgorithm::None) return true;
+        }
+        return false;
+    }
 };
 
 // --- Value: runtime variant type for USD values ---
@@ -199,6 +217,8 @@ public:
     Value(AssetTag, std::string&& v) : type_(TypeId::Asset), data_(std::move(v)) {}
 
     Value(TimeCode v, std::nullptr_t) : type_(TypeId::TimeCode), data_(v) {}
+    struct DurationTag {};
+    Value(DurationTag, Double v) : type_(TypeId::Duration), data_(v) {}
 
     // Dimensioned types — half precision
     Value(GfVec2h v)    : type_(TypeId::Half2),    data_(v) {}

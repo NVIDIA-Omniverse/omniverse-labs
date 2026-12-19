@@ -6,10 +6,13 @@
 #include "nanousd/nanousd.h"
 #include "nanousd/asset_resolver.h"
 #include "nanousd/geom_metrics.h"
+#include "nanousd/relative_path.h"
 #include "nanousd/resource.h"
 #include "nanousd/usdc_writer.h"
 #include "nanousd/usda_writer.h"
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
+#include "unicode_identifier.h"
 
 #include <algorithm>
 #include <climits>
@@ -19,6 +22,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -78,6 +82,9 @@ struct NanousdStage_s {
             if (!prim.IsValid() || displayPath.IsEmpty()) return;
             UsdPrim recordPrim = stage->GetPrimAtPath(displayPath);
             if (!recordPrim.IsValid()) recordPrim = prim;
+            // The instance root is concrete. Prune the entire branch at
+            // the first class on the path to a proxy.
+            if (recordPrim.GetSpecifier() == Specifier::Class) return;
 
             CachedFlatPrim rec;
             rec.path = displayPath.GetText();
@@ -85,6 +92,7 @@ struct NanousdStage_s {
             rec.parentIndex = parentIndex;
             rec.depth = static_cast<int>(displayPath.GetElements().size());
             rec.flags |= NANOUSD_FLAT_PRIM_INSTANCE_PROXY;
+            if (prim.IsInstance()) rec.flags |= NANOUSD_FLAT_PRIM_INSTANCE;
 
             const int selfIndex = static_cast<int>(cachedFlatTraversal.size());
             cachedFlatTraversal.push_back(std::move(rec));
@@ -141,6 +149,17 @@ struct NanousdPrim_s {
     // Resolve layer index through the graph (COW-safe)
     Layer& GetMutableLayer() {
         return stage->stage->GetGraph().GetMutableLayer(layerIndex);
+    }
+
+    Spec* GetLocalPrimSpec(const Path& primPath) {
+        if (!stage->stage->CanAuthorPrim(primPath)) return nullptr;
+        return GetMutableLayer().GetMutablePrimSpec(primPath);
+    }
+
+    Spec* GetEditSpec(const Path& path) {
+        if (!stage->stage->CanAuthorPrim(path)) return nullptr;
+        return layerIndex == 0 ? stage->stage->GetGraph().EnsureRootPrim(path)
+                               : GetMutableLayer().GetSpec(path);
     }
 
     mutable std::string cachedPath;
@@ -244,6 +263,11 @@ static std::optional<Value> GetAttrDefault(NanousdPrim_s* p, const char* name) {
     if (!attr.IsValid()) return std::nullopt;
     const Value* v = attr.GetDefault();
     if (!v) return std::nullopt;
+    if (v->GetTypeId() == TypeId::Duration || v->GetTypeId() == TypeId::TimeCode) {
+        auto def = attr.Get(UsdTimeCode::Default());
+        if (!def.found) return std::nullopt;
+        return std::move(def.value);
+    }
     return *v;
 }
 
@@ -422,17 +446,8 @@ static const char* ArcTypeName(ArcType type) {
     return "unknown";
 }
 
-static bool SafeParseTime(const std::string& key, double& out) {
-    try { out = std::stod(key); return true; } catch (...) { return false; }
-}
-
-static const Dictionary* GetTimeSamples(NanousdPrim_s* p, const char* name) {
-    if (!p || !name) return nullptr;
-    auto attr = p->prim.GetAttribute(name);
-    if (!attr.IsValid()) return nullptr;
-    auto* tsField = attr.GetTimeSamplesField();
-    if (!tsField) return nullptr;
-    return tsField->Get<Dictionary>();
+static UsdAttribute SampleAttribute(NanousdPrim prim, const char* name) {
+    return prim && name ? prim->prim.GetAttribute(name) : UsdAttribute{};
 }
 
 template <typename OutT, typename InT>
@@ -458,9 +473,9 @@ static int ReadVec(NanousdPrim_s* prim, const char* name, OutT* out) {
 
 template <typename VecT, size_t N, typename OutT>
 static int ReadSampleVec(NanousdPrim_s* prim, const char* name, double time, OutT* out) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return 0;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Linear);
+    auto attr = SampleAttribute(prim, name);
+    if (!out || !attr.IsValid()) return 0;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
     auto* v = resolved.value.Get<VecT>();
     if (!v) return 0;
@@ -672,7 +687,7 @@ static const char* be_kind(NanousdPrim prim) {
 }
 
 static int be_isactive(NanousdPrim prim) {
-    return (prim && prim->prim.IsActive()) ? 1 : 0;
+    return (prim && prim->prim.IsValid() && prim->prim.IsActive()) ? 1 : 0;
 }
 
 static int be_isdefined(NanousdPrim prim) {
@@ -860,156 +875,90 @@ static int be_attribarraylen(NanousdPrim prim, const char* name) {
     return -1;
 }
 
+// The flat array API counts components, even when maxlen ends partway
+// through a vector or matrix. Quaternions use native (i, j, k, real) order.
+template <typename T, typename Out>
+static int CopyComponents(const std::vector<T>& values, Out* out, int maxlen) {
+    using Storage = decltype(T::data);
+    constexpr size_t width = std::tuple_size<Storage>::value;
+    const size_t count = std::min<size_t>(maxlen, values.size() * width);
+    if constexpr (std::is_same_v<typename Storage::value_type, Out>) {
+        static_assert(sizeof(T) == sizeof(Out) * width);
+        if (count) std::memcpy(out, values.data(), count * sizeof(Out));
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = ConvertNumeric<Out>(values[i / width].data[i % width]);
+        }
+    }
+    return static_cast<int>(count);
+}
+
+template <typename T, typename Out>
+static int CopyScalars(const std::vector<T>& values, Out* out, int maxlen) {
+    const size_t count = std::min<size_t>(maxlen, values.size());
+    for (size_t i = 0; i < count; ++i) out[i] = ConvertNumeric<Out>(values[i]);
+    return static_cast<int>(count);
+}
+
+template <typename Out>
+static int ReadNumericArray(const Value& value, Out* out, int maxlen) {
+    if (!value.IsArray() || !out || maxlen <= 0) return -1;
+    if (auto* v = value.Get<std::vector<Float>>()) return CopyScalars(*v, out, maxlen);
+    if (auto* v = value.Get<std::vector<Double>>()) return CopyScalars(*v, out, maxlen);
+    if (auto* v = value.Get<std::vector<Half>>()) return CopyScalars(*v, out, maxlen);
+
+    if constexpr (std::is_same_v<Out, float>) {
+        if (auto* v = value.Get<std::vector<GfVec2f>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec3f>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec4f>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfQuatf>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec2h>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec3h>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec4h>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfQuath>>()) return CopyComponents(*v, out, maxlen);
+    } else {
+        if (auto* v = value.Get<std::vector<GfVec2d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec3d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec4d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfQuatd>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfMatrix2d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfMatrix3d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfMatrix4d>>()) return CopyComponents(*v, out, maxlen);
+    }
+    // Older layers may store individual Value elements.
+    const auto* values = value.Get<std::vector<Value>>();
+    if (!values) return -1;
+    int n = 0;
+    for (const auto& item : *values) {
+        if (n == maxlen) break;
+        if (auto* f = item.Get<Float>()) out[n++] = ConvertNumeric<Out>(*f);
+        else if (auto* d = item.Get<Double>()) out[n++] = ConvertNumeric<Out>(*d);
+        else if (auto* h = item.Get<Half>()) out[n++] = ConvertNumeric<Out>(*h);
+        else if (auto* i = item.Get<Int>()) out[n++] = ConvertNumeric<Out>(*i);
+        else {
+            auto append = [&](const auto& components) {
+                for (auto c : components) {
+                    if (n == maxlen) break;
+                    out[n++] = ConvertNumeric<Out>(c);
+                }
+            };
+            if constexpr (std::is_same_v<Out, float>) {
+                if (auto* q = item.Get<GfQuatf>()) append(q->data);
+                else if (auto* q = item.Get<GfQuath>()) append(q->data);
+                else if (auto* v = item.Get<GfVec3h>()) append(v->data);
+                else return -1;
+            } else {
+                if (auto* m = item.Get<GfMatrix4d>()) append(m->data);
+                else return -1;
+            }
+        }
+    }
+    return n;
+}
+
 static int be_attribarrayf(NanousdPrim prim, const char* name, float* out, int maxlen) {
     auto val = GetAttrDefault(prim, name);
-    if (!val || !out || maxlen <= 0 || !val->IsArray()) return -1;
-    // Typed float array — direct memcpy
-    if (auto* v = val->Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // Typed half array — convert
-    if (auto* v = val->Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    // Typed double array — convert
-    if (auto* v = val->Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    // Vec2f array (e.g. texCoord2f[]) — flatten to float buffer
-    if (auto* v = val->Get<std::vector<GfVec2f>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // Vec3f array (e.g. point3f[], normal3f[]) — flatten to float buffer
-    if (auto* v = val->Get<std::vector<GfVec3f>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // Vec4f array — flatten to float buffer
-    if (auto* v = val->Get<std::vector<GfVec4f>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // GfQuatf array — flatten to float buffer (4 floats per quat: i, j, k, r)
-    if (auto* v = val->Get<std::vector<GfQuatf>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            int rem = std::min(4, n - i * 4);
-            std::memcpy(out + i * 4, (*v)[i].data.data(), rem * sizeof(float));
-        }
-        return n;
-    }
-    // GfVec3h (half3) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfVec3h>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 3 < n; ++i) {
-            out[i*3]   = static_cast<float>((*v)[i][0]);
-            out[i*3+1] = static_cast<float>((*v)[i][1]);
-            out[i*3+2] = static_cast<float>((*v)[i][2]);
-        }
-        return n;
-    }
-    // GfVec2h (half2) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfVec2h>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 2 < n; ++i) {
-            out[i*2]   = static_cast<float>((*v)[i][0]);
-            out[i*2+1] = static_cast<float>((*v)[i][1]);
-        }
-        return n;
-    }
-    // GfVec4h (half4) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfVec4h>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i*4]   = static_cast<float>((*v)[i][0]);
-            out[i*4+1] = static_cast<float>((*v)[i][1]);
-            out[i*4+2] = static_cast<float>((*v)[i][2]);
-            out[i*4+3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    // GfQuath (half quaternion) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfQuath>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i*4]   = static_cast<float>((*v)[i][0]);
-            out[i*4+1] = static_cast<float>((*v)[i][1]);
-            out[i*4+2] = static_cast<float>((*v)[i][2]);
-            out[i*4+3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    // Legacy vector<Value> fallback
-    if (auto* v = val->Get<std::vector<Value>>()) {
-        // Check for GfQuatf elements
-        if (!v->empty() && (*v)[0].Get<GfQuatf>()) {
-            int nQ = static_cast<int>(v->size());
-            int total = nQ * 4;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nQ && i * 4 < n; ++i) {
-                if (auto* q = (*v)[i].Get<GfQuatf>()) {
-                    std::memcpy(out + i * 4, q->data.data(), 4 * sizeof(float));
-                }
-            }
-            return n;
-        }
-        // Check for GfQuath elements
-        if (!v->empty() && (*v)[0].Get<GfQuath>()) {
-            int nQ = static_cast<int>(v->size());
-            int total = nQ * 4;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nQ && i * 4 < n; ++i) {
-                if (auto* q = (*v)[i].Get<GfQuath>()) {
-                    out[i*4]   = static_cast<float>((*q)[0]);
-                    out[i*4+1] = static_cast<float>((*q)[1]);
-                    out[i*4+2] = static_cast<float>((*q)[2]);
-                    out[i*4+3] = static_cast<float>((*q)[3]);
-                }
-            }
-            return n;
-        }
-        // Check for GfVec3h elements
-        if (!v->empty() && (*v)[0].Get<GfVec3h>()) {
-            int nH = static_cast<int>(v->size());
-            int total = nH * 3;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nH && i * 3 < n; ++i) {
-                if (auto* h = (*v)[i].Get<GfVec3h>()) {
-                    out[i*3]   = static_cast<float>((*h)[0]);
-                    out[i*3+1] = static_cast<float>((*h)[1]);
-                    out[i*3+2] = static_cast<float>((*h)[2]);
-                }
-            }
-            return n;
-        }
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* f = (*v)[i].Get<Float>()) out[i] = *f;
-            else if (auto* d = (*v)[i].Get<Double>()) out[i] = static_cast<float>(*d);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<float>(*h);
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return val ? ReadNumericArray(*val, out, maxlen) : -1;
 }
 
 static int be_attribarrayi(NanousdPrim prim, const char* name, int* out, int maxlen) {
@@ -1053,34 +1002,39 @@ static int be_attribarrayi(NanousdPrim prim, const char* name, int* out, int max
 }
 
 static int be_hassamples(NanousdPrim prim, const char* name) {
-    if (!prim || !name) return 0;
-    auto attr = prim->prim.GetAttribute(name);
-    return attr.HasTimeSamples() ? 1 : 0;
+    return SampleAttribute(prim, name).HasTimeSamples() ? 1 : 0;
 }
 
 static int be_nsamplekeys(NanousdPrim prim, const char* name) {
-    auto* dict = GetTimeSamples(prim, name);
-    return dict ? static_cast<int>(dict->size()) : 0;
+    return static_cast<int>(SampleAttribute(prim, name).GetTimeSampleTimes().size());
 }
 
 static double be_samplekey(NanousdPrim prim, const char* name, int index) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict || index < 0 || index >= static_cast<int>(dict->size())) return 0.0;
-    auto it = dict->begin();
-    std::advance(it, index);
-    return std::stod(it->first);
+    if (index < 0) return 0.0;
+    const auto times = SampleAttribute(prim, name).GetTimeSampleTimes();
+    return static_cast<size_t>(index) < times.size() ? times[index] : 0.0;
+}
+
+// Resolve through the stage so retiming, splines, blocks and value
+// clips follow the same precedence as the C++ attribute API.
+template <class T>
+static T SampleScalar(NanousdPrim prim, const char* name, double time, int* ok) {
+    if (ok) *ok = 0;
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return T{};
+    auto sample = attr.Get(UsdTimeCode(time));
+    if (!sample.found) return T{};
+    T value;
+    if (auto* d = sample.value.Get<Double>()) value = ConvertNumeric<T>(*d);
+    else if (auto* f = sample.value.Get<Float>()) value = ConvertNumeric<T>(*f);
+    else if (auto* h = sample.value.Get<Half>()) value = ConvertNumeric<T>(*h);
+    else return T{};
+    if (ok) *ok = 1;
+    return value;
 }
 
 static float be_samplef(NanousdPrim prim, const char* name, double time, int* ok) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) { if (ok) *ok = 0; return 0.0f; }
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Linear);
-    if (!resolved.found) { if (ok) *ok = 0; return 0.0f; }
-    if (auto* h = resolved.value.Get<Half>()) { if (ok) *ok = 1; return static_cast<float>(*h); }
-    if (auto* f = resolved.value.Get<Float>()) { if (ok) *ok = 1; return *f; }
-    if (auto* d = resolved.value.Get<Double>()) { if (ok) *ok = 1; return static_cast<float>(*d); }
-    if (ok) *ok = 0;
-    return 0.0f;
+    return SampleScalar<float>(prim, name, time, ok);
 }
 
 static int be_samplev3f(NanousdPrim prim, const char* name, double time, float out[3]) {
@@ -1287,7 +1241,7 @@ static int be_layer_attr_nsamples(NanousdStage stage, int layerIdx,
             auto* val = spec->GetField(FieldNames::timeSamples);
             if (!val) return false;
             // timeSamples are stored as a Dictionary keyed by stringified
-            // time (see GetTimeSamples / the usda+usdc parsers), one entry
+            // time (see the USDA and USDC parsers), one entry
             // per sample -- NOT as a TimeSamples value.
             auto* ts = val->Get<Dictionary>();
             if (!ts) return false;
@@ -1464,6 +1418,7 @@ static double be_metadatad(NanousdStage stage, const char* key, int* ok) {
     auto& fields = stage->stage->GetComposedLayerSpec().GetFields();
     auto* v = fields.Get(Token(key));
     if (!v) { if (ok) *ok = 0; return 0.0; }
+    if (auto* b = v->Get<Bool>()) { if (ok) *ok = 1; return *b ? 1.0 : 0.0; }
     if (auto* d = v->Get<Double>()) { if (ok) *ok = 1; return *d; }
     if (auto* i = v->Get<Int>()) { if (ok) *ok = 1; return static_cast<double>(*i); }
     if (auto* f = v->Get<Float>()) { if (ok) *ok = 1; return static_cast<double>(*f); }
@@ -1482,25 +1437,77 @@ static const char* be_metadatas(NanousdStage stage, const char* key, int* ok) {
     return "";
 }
 
-static int be_set_stage_metadatad(NanousdStage stage, const char* key, double value) {
+static bool IsMetadataIdentifier(std::string_view key) {
+    size_t pos = 0;
+    if (!unicode::IsIdentifierStartAt(key, 0, &pos)) return false;
+    while (pos < key.size()) {
+        size_t len = 0;
+        if (!unicode::IsIdentifierContinueAt(key, pos, &len)) return false;
+        pos += len;
+    }
+    return true;
+}
+
+// Convert the three scalar C inputs to the declared field type before
+// authoring. Keep application-defined keys, but never put a scalar in a
+// dictionary or list field. The USDA writer must be able to read it back.
+static bool PrepareMetadata(SpecType scope, const Token& name, Value& value) {
+    if (!IsMetadataIdentifier(name.GetString())) return false;
+    const auto* field = FieldRegistry::Instance().Find(name);
+    if (!field) return true;
+    if (!field->specForms.count(scope)) return false;
+    if (auto* number = value.Get<Double>()) {
+        if (field->type == TypeId::Double) return true;
+        if (field->type == TypeId::Bool && (*number == 0 || *number == 1)) {
+            value = Value(*number != 0);
+            return true;
+        }
+        if (field->type == TypeId::Int && *number >= INT_MIN && *number <= INT_MAX &&
+            std::trunc(*number) == *number) {
+            value = Value(static_cast<Int>(*number));
+            return true;
+        }
+        return false;
+    }
+    const auto* token = value.Get<Token>();
+    const auto* text = token ? &token->GetString() : value.Get<String>();
+    if (!text) return false;
+    switch (field->type) {
+        case TypeId::Token:
+            if ((name == FieldNames::typeName || name.GetString() == "symmetryFunction") &&
+                !text->empty() && !IsMetadataIdentifier(*text)) return false;
+            value = Value(Token(*text));
+            return true;
+        case TypeId::String:
+            value = Value(String(*text));
+            return true;
+        case TypeId::Asset:
+            value = Value(Value::AssetTag{}, *text);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int SetStageMetadata(NanousdStage stage, const char* key, Value value) {
     if (!stage || !key || !stage->IsValid()) return 0;
-    stage->stage->GetMutableComposedLayerSpec().SetField(Token(key), Value(Double(value)));
-    stage->stage->GetMutableLayer().GetLayerSpec().SetField(Token(key), Value(Double(value)));
+    Token name(key);
+    if (!PrepareMetadata(SpecType::Layer, name, value)) return 0;
+    stage->stage->GetMutableComposedLayerSpec().SetField(name, value);
+    stage->stage->GetMutableLayer().GetLayerSpec().SetField(name, std::move(value));
     return 1;
+}
+
+static int be_set_stage_metadatad(NanousdStage stage, const char* key, double value) {
+    return SetStageMetadata(stage, key, Value(value));
 }
 
 static int be_set_stage_metadatas(NanousdStage stage, const char* key, const char* value) {
-    if (!stage || !key || !value || !stage->IsValid()) return 0;
-    stage->stage->GetMutableComposedLayerSpec().SetField(Token(key), Value(String(value)));
-    stage->stage->GetMutableLayer().GetLayerSpec().SetField(Token(key), Value(String(value)));
-    return 1;
+    return value ? SetStageMetadata(stage, key, Value(String(value))) : 0;
 }
 
 static int be_set_stage_metadata_token(NanousdStage stage, const char* key, const char* value) {
-    if (!stage || !key || !value || !stage->IsValid()) return 0;
-    stage->stage->GetMutableComposedLayerSpec().SetField(Token(key), Value(Token(value)));
-    stage->stage->GetMutableLayer().GetLayerSpec().SetField(Token(key), Value(Token(value)));
-    return 1;
+    return value ? SetStageMetadata(stage, key, Value(Token(value))) : 0;
 }
 
 // --- Schema queries ---
@@ -1539,61 +1546,7 @@ static int be_attribb(NanousdPrim prim, const char* name, int* ok) {
 
 static int be_attribarrayd(NanousdPrim prim, const char* name, double* out, int maxlen) {
     auto val = GetAttrDefault(prim, name);
-    if (!val || !out || maxlen <= 0 || !val->IsArray()) return -1;
-    // Typed double array — direct memcpy
-    if (auto* v = val->Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    // Typed float array — convert
-    if (auto* v = val->Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<double>((*v)[i]);
-        return n;
-    }
-    // Typed half array — convert
-    if (auto* v = val->Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i)
-            out[i] = static_cast<double>(static_cast<float>((*v)[i]));
-        return n;
-    }
-    // GfMatrix4d array — flatten 4x4 matrices to double buffer (16 doubles each)
-    if (auto* v = val->Get<std::vector<GfMatrix4d>>()) {
-        int total = static_cast<int>(v->size()) * 16;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 16 < n; ++i) {
-            int rem = std::min(16, n - i * 16);
-            std::memcpy(out + i * 16, (*v)[i].data.data(), rem * sizeof(double));
-        }
-        return n;
-    }
-    // Legacy vector<Value> fallback
-    if (auto* v = val->Get<std::vector<Value>>()) {
-        // Check if elements are Matrix4d
-        if (!v->empty() && (*v)[0].Get<GfMatrix4d>()) {
-            int nMats = static_cast<int>(v->size());
-            int total = nMats * 16;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nMats && i * 16 < n; ++i) {
-                if (auto* m = (*v)[i].Get<GfMatrix4d>()) {
-                    int rem = std::min(16, n - i * 16);
-                    std::memcpy(out + i * 16, m->data.data(), rem * sizeof(double));
-                }
-            }
-            return n;
-        }
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* d = (*v)[i].Get<Double>()) out[i] = *d;
-            else if (auto* f = (*v)[i].Get<Float>()) out[i] = static_cast<double>(*f);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<double>(static_cast<float>(*h));
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return val ? ReadNumericArray(*val, out, maxlen) : -1;
 }
 
 static int be_attribarrayi64(NanousdPrim prim, const char* name, int64_t* out, int maxlen) {
@@ -1627,15 +1580,7 @@ static int be_attribarrayi64(NanousdPrim prim, const char* name, int64_t* out, i
 // --- Additional time sample reads ---
 
 static double be_sampled(NanousdPrim prim, const char* name, double time, int* ok) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) { if (ok) *ok = 0; return 0.0; }
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Linear);
-    if (!resolved.found) { if (ok) *ok = 0; return 0.0; }
-    if (auto* d = resolved.value.Get<Double>()) { if (ok) *ok = 1; return *d; }
-    if (auto* f = resolved.value.Get<Float>()) { if (ok) *ok = 1; return static_cast<double>(*f); }
-    if (auto* h = resolved.value.Get<Half>()) { if (ok) *ok = 1; return static_cast<double>(static_cast<float>(*h)); }
-    if (ok) *ok = 0;
-    return 0.0;
+    return SampleScalar<double>(prim, name, time, ok);
 }
 
 // --- Array time sample reads ---
@@ -1648,199 +1593,29 @@ static int be_samplev2f(NanousdPrim prim, const char* name, double time, float o
 static int be_samplearrayf(NanousdPrim prim, const char* name, double time,
                             float* out, int maxlen) {
     if (!out || maxlen <= 0) return -1;
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return -1;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Held);
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return -1;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
-    const auto& val = resolved.value;
-    if (!val.IsArray()) return -1;
-    if (auto* v = val.Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec2f>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec3f>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec4f>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfQuatf>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            int rem = std::min(4, n - i * 4);
-            std::memcpy(out + i * 4, (*v)[i].data.data(),
-                        rem * sizeof(float));
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec2h>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 2 < n; ++i) {
-            out[i * 2 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 2 + 1 < n) out[i * 2 + 1] = static_cast<float>((*v)[i][1]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec3h>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 3 < n; ++i) {
-            out[i * 3 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 3 + 1 < n) out[i * 3 + 1] = static_cast<float>((*v)[i][1]);
-            if (i * 3 + 2 < n) out[i * 3 + 2] = static_cast<float>((*v)[i][2]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec4h>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i * 4 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 4 + 1 < n) out[i * 4 + 1] = static_cast<float>((*v)[i][1]);
-            if (i * 4 + 2 < n) out[i * 4 + 2] = static_cast<float>((*v)[i][2]);
-            if (i * 4 + 3 < n) out[i * 4 + 3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfQuath>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i * 4 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 4 + 1 < n) out[i * 4 + 1] = static_cast<float>((*v)[i][1]);
-            if (i * 4 + 2 < n) out[i * 4 + 2] = static_cast<float>((*v)[i][2]);
-            if (i * 4 + 3 < n) out[i * 4 + 3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Value>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* f = (*v)[i].Get<Float>()) out[i] = *f;
-            else if (auto* d = (*v)[i].Get<Double>()) out[i] = static_cast<float>(*d);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<float>(*h);
-            else if (auto* ii = (*v)[i].Get<Int>()) out[i] = static_cast<float>(*ii);
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return ReadNumericArray(resolved.value, out, maxlen);
 }
 
 static int be_samplearrayd(NanousdPrim prim, const char* name, double time,
                             double* out, int maxlen) {
     if (!out || maxlen <= 0) return -1;
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return -1;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Held);
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return -1;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
-    const auto& val = resolved.value;
-    if (!val.IsArray()) return -1;
-    if (auto* v = val.Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<double>((*v)[i]);
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i)
-            out[i] = static_cast<double>(static_cast<float>((*v)[i]));
-        return n;
-    }
-    // Typed double vector/quat/matrix arrays (Vec*d, Quatd, Matrix*d). These
-    // are contiguous std::array<double,N> (see types.h), so they flatten by
-    // memcpy. Without these, double-precision time-sampled arrays (matrix4d,
-    // quatd, point3d, vector3d - common xformOp/skel animation) fell through
-    // to -1 and were silently dropped (be_samplearrayf has the float twins).
-    if (auto* v = val.Get<std::vector<GfVec2d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 2);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec3d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 3);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec4d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 4);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfQuatd>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            int rem = std::min(4, n - i * 4);
-            std::memcpy(out + i * 4, (*v)[i].data.data(), rem * sizeof(double));
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfMatrix2d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 4);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfMatrix3d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 9);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfMatrix4d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 16);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Value>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* d = (*v)[i].Get<Double>()) out[i] = *d;
-            else if (auto* f = (*v)[i].Get<Float>()) out[i] = static_cast<double>(*f);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<double>(static_cast<float>(*h));
-            else if (auto* ii = (*v)[i].Get<Int>()) out[i] = static_cast<double>(*ii);
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return ReadNumericArray(resolved.value, out, maxlen);
 }
 
 static int be_samplearrayi(NanousdPrim prim, const char* name, double time,
                             int* out, int maxlen) {
     if (!out || maxlen <= 0) return -1;
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return -1;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Held);
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return -1;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
     const auto& val = resolved.value;
     if (!val.IsArray()) return -1;
@@ -2834,15 +2609,30 @@ static int be_create_rel(NanousdPrim prim, const char* name) {
     return 1;
 }
 
+static Path RelationshipTarget(NanousdPrim prim, const char* text) {
+    if (!text) return {};
+    Path path = RelativePath::Parse(text).Anchor(prim->prim.GetPath());
+    if (path.IsAbsoluteRoot()) return {};
+    if (!path.HasVariantSelections()) return path;
+
+    // A target identifies the composed object, independent of its variant.
+    Path result = Path::AbsoluteRoot();
+    for (const auto& part : path.GetElements())
+        result = result.AppendChild(part.name);
+    return path.HasProperty() ? result.AppendProperty(path.GetPropertyName()) : result;
+}
+
 static int be_set_reltargets(NanousdPrim prim, const char* name,
                               const char** targets, int count) {
-    if (!prim || !name || !targets) return 0;
+    if (!prim || !name || count < 0 || (count && !targets)) return 0;
     auto rel = prim->prim.GetRelationship(name);
     if (!rel.IsValid()) return 0;
     std::vector<Path> paths;
     paths.reserve(count);
     for (int i = 0; i < count; ++i) {
-        if (targets[i]) paths.push_back(Path::Parse(targets[i]));
+        Path target = RelationshipTarget(prim, targets[i]);
+        if (target.IsEmpty()) return 0;
+        paths.push_back(std::move(target));
     }
     return rel.SetTargets(paths) ? 1 : 0;
 }
@@ -2851,7 +2641,7 @@ static int be_add_reltarget(NanousdPrim prim, const char* name, const char* targ
     if (!prim || !name || !target) return 0;
     auto rel = prim->prim.GetRelationship(name);
     if (!rel.IsValid()) return 0;
-    return rel.AddTarget(Path::Parse(target)) ? 1 : 0;
+    return rel.AddTarget(RelationshipTarget(prim, target)) ? 1 : 0;
 }
 
 static int be_clear_reltargets(NanousdPrim prim, const char* name) {
@@ -2889,7 +2679,7 @@ static Specifier SpecifierFromString(const char* s) {
 
 static int be_set_specifier(NanousdPrim prim, const char* specifier) {
     if (!prim || !specifier || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
+    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
     spec->SetSpecifier(SpecifierFromString(specifier));
     if (prim->stage) prim->stage->traversalDirty = true;
@@ -2917,7 +2707,7 @@ static int be_add_reference(NanousdPrim prim, const char* assetPath,
     if (!prim->stage->IsValid()) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
 
     // Build the reference
@@ -2960,7 +2750,7 @@ static int be_add_payload(NanousdPrim prim, const char* assetPath,
     if (!prim || !prim->stage || !prim->stage->IsValid()) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
 
     Reference ref;  // Payload == Reference (per value.h)
@@ -2991,7 +2781,7 @@ static int be_add_listop_path(NanousdPrim prim, const Token& field,
     if (!primPath || primPath[0] == '\0') return 0;
 
     Path here = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(here));
+    auto* spec = prim->GetEditSpec(here);
     if (!spec) return 0;
 
     Path target = Path::Parse(primPath);
@@ -3049,7 +2839,7 @@ static int be_remove_listop_item(NanousdPrim prim, const char* field,
     if (listOpKind < 0 || listOpKind > 3 || index < 0) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetLocalPrimSpec(path);
     if (!spec) return 0;
 
     Token fieldTok(field);
@@ -3098,7 +2888,7 @@ static int be_set_active(NanousdPrim prim, int active) {
      * is invalid and only prim->path still names the spec to reactivate. */
     Path path = prim->prim.IsValid() ? prim->prim.GetPath() : prim->path;
     if (path.IsEmpty()) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
     spec->SetActive(active != 0);
     if (!prim->stage->stage->Recompose()) return 0;
@@ -3109,7 +2899,7 @@ static int be_set_active(NanousdPrim prim, int active) {
 static int be_set_instanceable(NanousdPrim prim, int instanceable) {
     if (!prim || !prim->stage || !prim->stage->IsValid()) return 0;
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
     spec->SetInstanceable(instanceable != 0);
     if (!prim->stage->stage->Recompose()) return 0;
@@ -3121,7 +2911,7 @@ static int be_remove_api(NanousdPrim prim, const char* schemaName) {
     if (!prim || !prim->stage || !schemaName || !schemaName[0]) return 0;
     if (!prim->stage->IsValid()) return 0;
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetLocalPrimSpec(path);
     if (!spec) return 0;
 
     auto* val = spec->GetField(FieldNames::apiSchemas);
@@ -3156,7 +2946,7 @@ static int be_remove_api(NanousdPrim prim, const char* schemaName) {
 static int be_remove_prim(NanousdPrim prim) {
     if (!prim || !prim->stage || !prim->stage->IsValid()) return 0;
     Path path = prim->prim.GetPath();
-    if (path.IsAbsoluteRoot()) return 0;  // refuse to remove pseudo-root
+    if (!prim->stage->stage->CanAuthorPrim(path)) return 0;
 
     auto& layer = prim->GetMutableLayer();
 
@@ -3198,7 +2988,7 @@ static int be_create_variantset(NanousdPrim prim, const char* setName) {
     if (!prim->stage->IsValid()) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetLocalPrimSpec(path);
     if (!spec) return 0;
 
     // variantSetNames is authored as ListOp<std::string>::CreateExplicit per
@@ -3395,19 +3185,18 @@ static int be_get_local_transform(NanousdPrim prim, double time, double out[16],
 
 static int be_write_usdc(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStage(*stage->stage);
+    Layer flat = FlattenStageForExport(*stage->stage);
     return WriteUsdcFile(flat, filepath) ? 1 : 0;
 }
 
 static int be_write_usdz(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStage(*stage->stage);
-    return WriteUsdzFile(flat, filepath) ? 1 : 0;
+    return detail::WriteStagePackage(*stage->stage, filepath) ? 1 : 0;
 }
 
 static int be_write_usda(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStage(*stage->stage);
+    Layer flat = FlattenStageForExport(*stage->stage);
     return WriteUsdaFile(flat, filepath) ? 1 : 0;
 }
 
@@ -3439,6 +3228,7 @@ static double be_prim_metadatad(NanousdPrim prim, const char* key, int* ok) {
     if (!prim || !key) { if (ok) *ok = 0; return 0.0; }
     auto val = prim->prim.GetPrimMetadata(Token(key));
     if (!val) { if (ok) *ok = 0; return 0.0; }
+    if (auto* b = val->Get<Bool>()) { if (ok) *ok = 1; return *b ? 1.0 : 0.0; }
     if (auto* d = val->Get<Double>()) { if (ok) *ok = 1; return *d; }
     if (auto* i = val->Get<Int>()) { if (ok) *ok = 1; return static_cast<double>(*i); }
     if (auto* f = val->Get<Float>()) { if (ok) *ok = 1; return static_cast<double>(*f); }
@@ -3446,31 +3236,29 @@ static double be_prim_metadatad(NanousdPrim prim, const char* key, int* ok) {
     return 0.0;
 }
 
-static int be_set_prim_metadatas(NanousdPrim prim, const char* key, const char* value) {
-    if (!prim || !key || !value || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
+static int SetPrimMetadata(NanousdPrim prim, const char* key, Value value) {
+    if (!prim || !key || !prim->stage) return 0;
+    Token name(key);
+    if (!PrepareMetadata(SpecType::Prim, name, value)) return 0;
+    if (name == FieldNames::active) return be_set_active(prim, *value.Get<Bool>());
+    if (name == FieldNames::instanceable) return be_set_instanceable(prim, *value.Get<Bool>());
+    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
-    spec->SetField(Token(key), Value(String(value)));
+    spec->SetField(name, std::move(value));
     prim->InvalidateCache();
     return 1;
+}
+
+static int be_set_prim_metadatas(NanousdPrim prim, const char* key, const char* value) {
+    return value ? SetPrimMetadata(prim, key, Value(String(value))) : 0;
 }
 
 static int be_set_prim_metadatad(NanousdPrim prim, const char* key, double value) {
-    if (!prim || !key || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
-    if (!spec) return 0;
-    spec->SetField(Token(key), Value(Double(value)));
-    prim->InvalidateCache();
-    return 1;
+    return SetPrimMetadata(prim, key, Value(value));
 }
 
 static int be_set_prim_metadata_token(NanousdPrim prim, const char* key, const char* value) {
-    if (!prim || !key || !value || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
-    if (!spec) return 0;
-    spec->SetField(Token(key), Value(Token(value)));
-    prim->InvalidateCache();
-    return 1;
+    return value ? SetPrimMetadata(prim, key, Value(Token(value))) : 0;
 }
 
 // Token scalar reader

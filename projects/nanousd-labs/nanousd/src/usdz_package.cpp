@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
 #include "nanousd/resource.h"
+#include "nanousd/stage.h"
 #include "nanousd/usda_writer.h"
 #include "nanousd/usdc_writer.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -32,6 +36,7 @@ struct ZipEntry {
     std::string name;
     uint16_t flags = 0;
     uint16_t method = 0;
+    uint32_t crc = 0;
     uint32_t compressedSize = 0;
     uint32_t uncompressedSize = 0;
     uint32_t localHeaderOffset = 0;
@@ -77,14 +82,19 @@ void AppendU32(std::vector<uint8_t>& out, uint32_t v) {
 }
 
 uint32_t Crc32(const std::vector<uint8_t>& data) {
-    uint32_t crc = 0xffffffffu;
-    for (uint8_t b : data) {
-        crc ^= b;
-        for (int i = 0; i < 8; ++i) {
-            uint32_t mask = 0u - (crc & 1u);
-            crc = (crc >> 1) ^ (0xedb88320u & mask);
+    static constexpr auto table = [] {
+        std::array<uint32_t, 256> values{};
+        for (uint32_t i = 0; i < values.size(); ++i) {
+            uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit)
+                c = (c >> 1) ^ ((c & 1u) ? 0xedb88320u : 0u);
+            values[i] = c;
         }
-    }
+        return values;
+    }();
+    uint32_t crc = 0xffffffffu;
+    for (uint8_t b : data)
+        crc = (crc >> 8) ^ table[(crc ^ b) & 0xffu];
     return ~crc;
 }
 
@@ -106,12 +116,12 @@ bool HasLowerExtension(std::string_view path, std::string_view ext) {
            lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
 }
 
-uint16_t ComputeLocalExtraSize(uint64_t localHeaderOffset,
-                               uint16_t nameSize,
-                               uint32_t dataSize) {
-    uint64_t endWithoutExtra = localHeaderOffset + 30u + nameSize + dataSize;
+// USDZ aligns the start of each file's data, after the local header,
+// name and extra field. The following header may start at any offset.
+uint16_t ComputeLocalExtraSize(uint64_t localHeaderOffset, uint16_t nameSize) {
+    const uint64_t dataOffset = localHeaderOffset + 30u + nameSize;
     uint16_t extraSize = static_cast<uint16_t>(
-        (kUsdzAlignment - (endWithoutExtra % kUsdzAlignment)) %
+        (kUsdzAlignment - (dataOffset % kUsdzAlignment)) %
         kUsdzAlignment);
     if (extraSize > 0 && extraSize < 4) extraSize += static_cast<uint16_t>(kUsdzAlignment);
     return extraSize;
@@ -171,10 +181,6 @@ bool AppendLocalFileHeader(std::vector<uint8_t>& out,
                            const UsdzFileEntry& entry,
                            ZipCentralWriteEntry* central,
                            std::string* error) {
-    if ((out.size() % kUsdzAlignment) != 0) {
-        if (error) *error = "Internal USDZ writer alignment error";
-        return false;
-    }
     if (out.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
         if (error) *error = "USDZ package exceeds 32-bit ZIP offset range";
         return false;
@@ -186,8 +192,7 @@ bool AppendLocalFileHeader(std::vector<uint8_t>& out,
     central->localHeaderOffset = static_cast<uint32_t>(out.size());
     central->localExtraSize =
         ComputeLocalExtraSize(central->localHeaderOffset,
-                              static_cast<uint16_t>(central->name.size()),
-                              central->size);
+                              static_cast<uint16_t>(central->name.size()));
 
     AppendU32(out, kLocalSignature);
     AppendU16(out, kZipVersion20);
@@ -306,6 +311,7 @@ std::optional<ZipDirectory> ParseCentralDirectory(const uint8_t* central,
         ZipEntry entry;
         entry.flags = ReadU16(h + 8);
         entry.method = ReadU16(h + 10);
+        entry.crc = ReadU32(h + 16);
         entry.compressedSize = ReadU32(h + 20);
         entry.uncompressedSize = ReadU32(h + 24);
         const uint16_t nameLen = ReadU16(h + 28);
@@ -511,7 +517,7 @@ const ZipEntry* FindEntry(const ZipDirectory& dir, const std::string& entryPath)
     return nullptr;
 }
 
-bool ReadEntryData(const ZipDirectory& dir,
+bool ReadEntryBytes(const ZipDirectory& dir,
                    const ZipEntry& entry,
                    std::vector<uint8_t>& data,
                    std::string* error) {
@@ -596,13 +602,22 @@ bool ReadEntryData(const ZipDirectory& dir,
     return true;
 }
 
+bool ReadEntryData(const ZipDirectory& dir, const ZipEntry& entry,
+                   std::vector<uint8_t>& data, std::string* error) {
+    if (!ReadEntryBytes(dir, entry, data, error)) return false;
+    if (Crc32(data) == entry.crc) return true;
+    data.clear();
+    if (error) *error = "USDZ checksum mismatch: " + entry.name;
+    return false;
+}
+
 } // anonymous namespace
 
 bool HasUsdzExtension(std::string_view path) {
     std::string packagePath;
     std::string entryPath;
     if (SplitPackageIdentifier(path, &packagePath, &entryPath))
-        path = packagePath;
+        path = entryPath;
 
     size_t slash = path.find_last_of("/\\");
     size_t dot = path.find_last_of('.');
@@ -617,31 +632,57 @@ bool IsPackageIdentifier(std::string_view identifier) {
     return SplitPackageIdentifier(identifier, &packagePath, &entryPath);
 }
 
+// A nested package is spelled outer.usdz[inner.usdz[image.png]].
+// Brackets in an entry name are escaped. A filesystem prefix can
+// contain ordinary brackets, so start at the innermost closing one.
+static size_t PackageClosers(std::string_view path) {
+    size_t end = path.size();
+    while (end && path[end - 1] == ']' && (end < 2 || path[end - 2] != '\\'))
+        --end;
+    return path.size() - end;
+}
+
 bool SplitPackageIdentifier(std::string_view identifier,
                             std::string* packagePath,
                             std::string* entryPath) {
-    if (identifier.empty() || identifier.back() != ']') return false;
-    size_t open = std::string_view::npos;
-    int bracketDepth = 0;
-    for (size_t i = identifier.size(); i-- > 0;) {
-        if (identifier[i] == ']') {
-            ++bracketDepth;
-        } else if (identifier[i] == '[') {
-            --bracketDepth;
-            if (bracketDepth == 0) {
-                open = i;
-                break;
-            }
+    const size_t depth = PackageClosers(identifier);
+    if (!depth || depth > detail::kMaxPackageDepth) return false;
+    const size_t end = identifier.size() - depth;
+    size_t open = end;
+    size_t pairs = 0;
+    while (open) {
+        --open;
+        if (open && identifier[open - 1] == '\\') continue;
+        if (identifier[open] == ']') ++pairs;
+        if (identifier[open] == '[') {
+            if (pairs == 0) break;
+            --pairs;
         }
     }
-    if (open == std::string_view::npos || open == 0 || open + 1 >= identifier.size())
-        return false;
-
-    if (packagePath) packagePath->assign(identifier.substr(0, open));
+    if (!open || open + 1 == end) return false;
+    // Adjacent selectors such as a[b][c] can recurse even when there is
+    // only one trailing bracket. Bound these as well as a[b[c]].
+    if (depth > 1 || identifier[open - 1] == ']') {
+        size_t levels = 1;
+        for (size_t i = 0; i < open; ++i) {
+            if (identifier[i] == '[' && (!i || identifier[i - 1] != '\\'))
+                ++levels;
+        }
+        if (levels < depth || levels > detail::kMaxPackageDepth) return false;
+    }
+    if (packagePath) {
+        packagePath->assign(identifier.substr(0, open));
+        packagePath->append(depth - 1, ']');
+    }
     if (entryPath) {
-        entryPath->assign(identifier.substr(open + 1,
-                                            identifier.size() - open - 2));
-        *entryPath = NormalizePackageEntryPath(*entryPath);
+        std::string entry;
+        for (size_t i = open + 1; i < end; ++i) {
+            if (identifier[i] == '\\' && i + 1 < end &&
+                (identifier[i + 1] == '[' || identifier[i + 1] == ']'))
+                ++i;
+            entry.push_back(identifier[i]);
+        }
+        *entryPath = NormalizePackageEntryPath(entry);
     }
     return true;
 }
@@ -696,14 +737,51 @@ std::string JoinPackageEntryPath(std::string_view anchorEntry,
 
 std::string MakePackageIdentifier(const std::string& packagePath,
                                   const std::string& entryPath) {
-    return packagePath + "[" + NormalizePackageEntryPath(entryPath) + "]";
+    const size_t depth = PackageClosers(packagePath);
+    std::string result = packagePath.substr(0, packagePath.size() - depth);
+    result.push_back('[');
+    for (char c : NormalizePackageEntryPath(entryPath)) {
+        if (c == '[' || c == ']') result.push_back('\\');
+        result.push_back(c);
+    }
+    result.append(depth + 1, ']');
+    return result;
+}
+
+std::string detail::PackageLayerPath(std::string path) {
+    // Keep raw resource reads byte-for-byte. Only a layer open descends
+    // into a package's first entry, which can itself be a package.
+    for (size_t i = 0; i < kMaxPackageDepth && HasUsdzExtension(path); ++i) {
+        auto root = GetUsdzRootLayerPath(path);
+        if (root.empty()) break;
+        path = MakePackageIdentifier(path, root);
+    }
+    return path;
+}
+
+std::string detail::ResolvePackageEntry(const std::string& packagePath,
+                                        const std::string& anchorEntry,
+                                        const std::string& assetPath,
+                                        bool anchored) {
+    std::string entry = JoinPackageEntryPath(anchorEntry, assetPath);
+    if (!anchored) {
+        // A search path tries the authoring layer's directory first,
+        // then the default layer's directory in the same package.
+        auto dir = ReadCentralDirectory(packagePath, nullptr);
+        if (dir && !dir->entries.empty() && !FindEntry(*dir, entry)) {
+            auto other = JoinPackageEntryPath(dir->entries.front().name, assetPath);
+            if (FindEntry(*dir, other)) entry = std::move(other);
+        }
+    }
+    return MakePackageIdentifier(packagePath, entry);
 }
 
 std::string GetUsdzRootLayerPath(const std::string& packagePath,
                                  std::string* error) {
     std::string package;
     std::string entry;
-    if (SplitPackageIdentifier(packagePath, &package, &entry)) return entry;
+    if (SplitPackageIdentifier(packagePath, &package, &entry) && !HasUsdzExtension(entry))
+        return entry;
 
     auto dir = ReadCentralDirectory(packagePath, error);
     if (!dir) return {};
@@ -759,6 +837,95 @@ UsdzReadResult ReadUsdzFile(const std::string& packagePathOrIdentifier) {
 
     result.success = true;
     return result;
+}
+
+static bool IsTile(std::string_view name, std::string_view pattern, size_t pos) {
+    constexpr size_t marker = sizeof("<UDIM>") - 1;
+    if (name.size() + marker != pattern.size() + 4 ||
+        name.substr(0, pos) != pattern.substr(0, pos) ||
+        name.substr(pos + 4) != pattern.substr(pos + marker))
+        return false;
+    auto digits = name.substr(pos, 4);
+    return digits.front() == '1' && digits != "1000" &&
+           digits.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+bool detail::WriteStagePackage(const Stage& stage, const std::string& path) {
+    // Only read members of packages that contributed layers to this stage.
+    // A flattened asset can otherwise name an unrelated file on the host.
+    struct Source {
+        std::string prefix;
+        std::optional<ZipDirectory> directory;
+    };
+    std::map<std::string, Source> sources;
+    for (const auto& layer : stage.GetGraph().layerPaths) {
+        std::string package;
+        if (SplitPackageIdentifier(layer, &package, nullptr))
+            sources.try_emplace(package);
+    }
+    Layer flat = FlattenStageForExport(stage);
+    if (sources.empty()) return WriteUsdzFile(flat, path);
+
+    size_t index = 0;
+    for (auto& source : sources)
+        source.second.prefix = "assets/" + std::to_string(index++) + "/";
+    std::map<std::string, std::vector<uint8_t>> assets;
+    std::string error;
+    RemapLayerAssets(flat, [&](const std::string&, const std::string& id) {
+        std::string package, member;
+        if (!error.empty() || !SplitPackageIdentifier(id, &package, &member))
+            return id;
+        // A texture can live in a nested archive that supplied no USD
+        // layers. Copy the archive member and keep its inner selector.
+        std::vector<std::string> nested;
+        auto it = sources.find(package);
+        while (it == sources.end()) {
+            std::string parent, child;
+            if (!SplitPackageIdentifier(package, &parent, &child)) return id;
+            nested.push_back(std::move(member));
+            package = std::move(parent);
+            member = std::move(child);
+            it = sources.find(package);
+        }
+        Source& source = it->second;
+        if (!source.directory)
+            source.directory = ReadCentralDirectory(package, &error);
+        if (!source.directory) return id;
+        const auto& dir = *source.directory;
+        auto collect = [&](const ZipEntry& entry) {
+            auto inserted = assets.try_emplace(source.prefix + entry.name);
+            return !inserted.second ||
+                   ReadEntryData(dir, entry, inserted.first->second, &error);
+        };
+
+        const size_t udim = member.find("<UDIM>");
+        if (udim == std::string::npos) {
+            const auto* entry = FindEntry(dir, member);
+            if (!entry || !collect(*entry)) return id;
+        } else {
+            bool matched = false;
+            for (const auto& entry : dir.entries) {
+                if (!IsTile(entry.name, member, udim)) continue;
+                if (!collect(entry)) return id;
+                matched = true;
+            }
+            if (!matched) return id;
+        }
+        std::string result = "./" + source.prefix + member;
+        for (auto part = nested.rbegin(); part != nested.rend(); ++part)
+            result = MakePackageIdentifier(result, *part);
+        return result;
+    });
+    // Finish every read before touching the destination, including for a
+    // save over the original package.
+    if (!error.empty()) return false;
+    auto root = WriteRootLayerBytes(flat, "root.usdc", &error);
+    if (root.empty()) return false;
+    std::vector<UsdzFileEntry> entries;
+    entries.push_back({"root.usdc", std::move(root)});
+    for (auto& asset : assets)
+        entries.push_back({asset.first, std::move(asset.second)});
+    return WriteUsdzFile(entries, path);
 }
 
 UsdzWriteResult WriteUsdz(const std::vector<UsdzFileEntry>& entries) {

@@ -768,8 +768,15 @@ static int write_stored_zip(const char* path,
         zip_write_u32(f, central[i].size);
         zip_write_u32(f, central[i].size);
         zip_write_u16(f, (uint16_t)name_len);
-        zip_write_u16(f, 0);  /* extra length */
+        /* USDZ aligns each payload. Include a four-byte ZIP extra field
+         * header in the offset so even one byte of padding is valid. */
+        const size_t start = (size_t)offset + 30u + name_len + 4u;
+        const uint16_t padding = (uint16_t)((64u - start % 64u) % 64u);
+        zip_write_u16(f, (uint16_t)(4u + padding));
         fwrite(entries[i].name, 1, name_len, f);
+        zip_write_u16(f, 0xffffu);
+        zip_write_u16(f, padding);
+        for (uint16_t j = 0; j < padding; ++j) fputc(0, f);
         fwrite(entries[i].data, 1, entries[i].size, f);
     }
 
@@ -1465,6 +1472,18 @@ static void test_foundational_type_names(void) {
     ASSERT(nanousd_attribarraylen(root, "matrices2") == 1);
     ASSERT(nanousd_attribarraylen(root, "matrices3") == 1);
     ASSERT(nanousd_attribarraylen(root, "points") == 2);
+
+    /* Length counts elements. Flat reads count scalar components. */
+    float f[4];
+    double d[4];
+    ASSERT(nanousd_attribarrayf(root, "h2s", f, 4) == 2);
+    ASSERT(f[0] == 0.5f && f[1] == 1.0f);
+    ASSERT(nanousd_attribarrayf(root, "qaths", f, 4) == 4);
+    ASSERT(f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 1);
+    ASSERT(nanousd_attribarrayd(root, "matrices2", d, 4) == 4);
+    ASSERT(d[0] == 1 && d[1] == 0 && d[2] == 0 && d[3] == 1);
+    ASSERT(nanousd_attribarrayd(root, "timecodes", d, 4) == 3);
+    ASSERT(d[0] == 1 && d[1] == 12.5 && d[2] == 24);
 
     nanousd_freeprim(root);
     nanousd_close(stage);
@@ -3062,6 +3081,11 @@ static void test_package_usdz_read(void) {
     ASSERT_STR_EQ(packed_remote,
                   "https://example.com/assets/car.usdz[textures/paint.png]");
 
+    /* The export must still resolve its texture with the original gone. */
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", tmp_path("nanousd_compliance_export.usdz"));
+    remove(copy);
+    ASSERT(nanousd_write_usdz(stage, copy) == 1);
     nanousd_freeprim(world);
     nanousd_close(stage);
 
@@ -3079,6 +3103,20 @@ static void test_package_usdz_read(void) {
     nanousd_freeprim(model_prim);
     nanousd_close(model_stage);
     remove(pkg);
+
+    stage = nanousd_open(copy);
+    ASSERT(stage != NULL && nanousd_isvalid(stage));
+    world = nanousd_primpath(stage, "/World");
+    ASSERT(world != NULL);
+    texture = nanousd_attribasset(world, "inputs:texture", &ok);
+    ASSERT(ok == 1 && texture != NULL);
+    ASSERT(nanousd_read_asset_bytes(texture, &texture_data, &texture_size) == 1);
+    ASSERT(texture_data != NULL && texture_size == sizeof(texture_bytes) - 1);
+    ASSERT(memcmp(texture_data, texture_bytes, texture_size) == 0);
+    nanousd_free_bytes(texture_data);
+    nanousd_freeprim(world);
+    nanousd_close(stage);
+    remove(copy);
     TEST_PASS();
 }
 
@@ -3405,8 +3443,58 @@ static void test_specifier_class_reachable(void) {
     float val = nanousd_attribf(cls, "value", &ok);
     ASSERT(ok && fabs(val - 2.0f) < 0.001f);
 
+    ASSERT(nanousd_nchildren(cls) == 1);
+    NanousdPrim child = nanousd_child(cls, 0);
+    ASSERT(child && nanousd_isabstract(child));
+    ASSERT_STR_EQ(nanousd_path(child), "/Abstract/AbstractChild");
+    nanousd_freeprim(child);
     nanousd_freeprim(cls);
+    ASSERT(nanousd_nprims(stage) == 2);
+    ASSERT(nanousd_traverse_flat(stage, NULL, 0) == 2);
     nanousd_close(stage);
+
+    /* A class inside a prototype must not become a visible proxy. */
+    const char* path = tmp_path("nanousd_class_in_instance.usda");
+    FILE* f = fopen(path, "wb");
+    ASSERT(f);
+    fputs("#usda 1.0\n"
+          "over \"Parts\" {\n"
+          "    def Cube \"Rotor\" {}\n"
+          "}\n"
+          "over \"Source\" {\n"
+          "    class \"Template\" {\n"
+          "        def Cube \"Child\" {}\n"
+          "    }\n"
+          "    def Xform \"Body\" (\n"
+          "        instanceable = true\n"
+          "        references = </Parts>\n"
+          "    ) {}\n"
+          "}\n"
+          "def Xform \"Copy\" (\n"
+          "    instanceable = true\n"
+          "    references = </Source>\n"
+          ") {}\n", f);
+    fclose(f);
+    stage = nanousd_open(path);
+    ASSERT(stage && nanousd_isvalid(stage));
+    NanousdFlatPrim flat[3] = {0};
+    ASSERT(nanousd_traverse_flat(stage, flat, 1) == 3);
+    ASSERT_STR_EQ(flat[0].path, "/Copy");
+    ASSERT(flat[1].path == NULL);
+    const char* root = flat[0].path;
+    ASSERT(nanousd_traverse_flat(stage, flat, 3) == 3);
+    ASSERT_STR_EQ(root, "/Copy");
+    ASSERT_STR_EQ(flat[1].path, "/Copy/Body");
+    ASSERT(flat[1].parent_index == 0);
+    ASSERT(flat[0].depth == 1);
+    ASSERT(flat[1].depth == 2);
+    ASSERT(flat[1].flags & NANOUSD_FLAT_PRIM_INSTANCE);
+    ASSERT(flat[1].flags & NANOUSD_FLAT_PRIM_INSTANCE_PROXY);
+    ASSERT_STR_EQ(flat[2].path, "/Copy/Body/Rotor");
+    ASSERT(flat[2].parent_index == 1 && flat[2].depth == 3);
+    ASSERT(flat[2].flags == NANOUSD_FLAT_PRIM_INSTANCE_PROXY);
+    nanousd_close(stage);
+    remove(path);
     TEST_PASS();
 }
 
@@ -3638,6 +3726,20 @@ static void test_fixture_sampled_layer_compare(void) {
         "fixture_compare/sampled_root.usda",
         NULL, 0,
         "fixture_compare/sampled_expected.json"));
+
+    /* The live C API must resolve the same opinions as the flatten pass. */
+    NanousdStage stage = nanousd_open(usda_path("fixture_compare/sampled_root.usda"));
+    ASSERT(stage && nanousd_isvalid(stage));
+    NanousdPrim world = nanousd_primpath(stage, "/World");
+    ASSERT(world);
+    ASSERT(nanousd_nsamplekeys(world, "strongDefault") == 0);
+    ASSERT(nanousd_nsamplekeys(world, "clipRadius") == 3);
+    ASSERT(nanousd_samplekey(world, "clipRadius", 2) == 20.0);
+    int ok = 0;
+    ASSERT(nanousd_samplef(world, "clipRadius", 5.0, &ok) == 10.5f && ok);
+    ASSERT(nanousd_sampled(world, "splineOnly", 5.0, &ok) == 2.0 && ok);
+    nanousd_freeprim(world);
+    nanousd_close(stage);
     TEST_PASS();
 }
 
@@ -4598,6 +4700,13 @@ static void test_write_stage_metadata(void) {
     /* Set string metadata */
     ASSERT(nanousd_set_stage_metadatas(stage, "upAxis", "Z") == 1);
 
+    /* Reject a bad type, scope or spelling before replacing the old value. */
+    ASSERT(!nanousd_set_stage_metadatas(stage, "metersPerUnit", "meters"));
+    ASSERT(!nanousd_set_stage_metadatad(stage, "upAxis", 2.0));
+    ASSERT(!nanousd_set_stage_metadatas(stage, "customLayerData", "scalar"));
+    ASSERT(!nanousd_set_stage_metadatas(stage, "bad key", "x"));
+    ASSERT(!nanousd_set_stage_metadatad(stage, "elementSize", 1.0));
+
     /* Read back */
     int ok = 0;
     double mpu = nanousd_metadatad(stage, "metersPerUnit", &ok);
@@ -4706,6 +4815,9 @@ static void test_array_time_samples(void) {
     ASSERT(n == 6);
     ASSERT(dvbuf[0] == 1.5 && dvbuf[1] == 2.5 && dvbuf[2] == 3.5);
     ASSERT(dvbuf[3] == 4.5 && dvbuf[4] == 5.5 && dvbuf[5] == 6.5);
+    n = nanousd_samplearrayd(root, "dpts", 50.0, dvbuf, 6);
+    ASSERT(n == 6);
+    ASSERT(dvbuf[0] == 4.25 && dvbuf[5] == 9.25);
     n = nanousd_samplearrayd(root, "dpts", 100.0, dvbuf, 6);
     ASSERT(n == 6);
     ASSERT(dvbuf[0] == 7.0 && dvbuf[5] == 12.0);
@@ -4720,14 +4832,18 @@ static void test_array_time_samples(void) {
     n = nanousd_samplearrayd(root, "dm3", 0.0, dm3buf, 9);
     ASSERT(n == 9);
     ASSERT(dm3buf[0] == 1.0 && dm3buf[4] == 5.0 && dm3buf[8] == 9.0);
-    /* quatd (distinct per-element copy path): 4 components, order-independent sum check */
+    /* Flat quaternion arrays use imaginary components first. */
     double dqbuf[4];
     n = nanousd_samplearrayd(root, "dquats", 0.0, dqbuf, 4);
     ASSERT(n == 4);
-    {
-        double qsum = dqbuf[0] + dqbuf[1] + dqbuf[2] + dqbuf[3];
-        ASSERT(qsum > 0.999 && qsum < 1.001);
-    }
+    ASSERT_FLOAT_EQ(dqbuf[0], 0.2, 1e-8);
+    ASSERT_FLOAT_EQ(dqbuf[1], 0.3, 1e-8);
+    ASSERT_FLOAT_EQ(dqbuf[2], 0.4, 1e-8);
+    ASSERT_FLOAT_EQ(dqbuf[3], 0.1, 1e-8);
+    /* A partial read must leave the next component untouched. */
+    dqbuf[3] = -1.0;
+    ASSERT(nanousd_samplearrayd(root, "dquats", 0.0, dqbuf, 3) == 3);
+    ASSERT(dqbuf[3] == -1.0);
 
     /* Int array time samples */
     ASSERT(nanousd_hassamples(root, "flags") == 1);
@@ -5775,6 +5891,11 @@ static void test_prim_metadata(void) {
 
     /* Set kind (token-typed) */
     ASSERT(nanousd_set_prim_metadata_token(prim, "kind", "assembly") == 1);
+    ASSERT(!nanousd_set_prim_metadatad(prim, "kind", 2.0));
+    ASSERT(!nanousd_set_prim_metadatas(prim, "customData", "scalar"));
+    ASSERT(!nanousd_set_prim_metadatad(prim, "metersPerUnit", 1.0));
+    ASSERT(!nanousd_set_prim_metadatas(prim, "interpolation", "vertex"));
+    ASSERT(!nanousd_set_prim_metadata_token(prim, "bindMaterialAs", "strongerThanDescendants"));
     int ok = 0;
     const char* kind = nanousd_prim_metadatas(prim, "kind", &ok);
     ASSERT(ok == 1);
@@ -6163,6 +6284,86 @@ static void test_isinstance(void) {
     TEST_PASS();
 }
 
+static void test_shared_geometry(int roundtrip) {
+    NanousdStage stage = nanousd_open("tests/composition/instancing_over.usda");
+    ASSERT(stage && nanousd_isvalid(stage));
+
+    /* Each save consumes the previous writer's output. */
+    const char* files[] = {"nanousd_shared.usda", "nanousd_shared.usdc",
+                           "nanousd_shared.usdz"};
+    int (*writers[])(NanousdStage, const char*) = {
+        nanousd_write_usda, nanousd_write_usdc, nanousd_write_usdz
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        ASSERT(nanousd_stage_nprototypes(stage) == 1);
+        NanousdPrim proto = nanousd_stage_prototype(stage, 0);
+        ASSERT(proto && nanousd_isprototype(proto));
+        ASSERT(nanousd_ninstances(proto) == 2);
+        ASSERT(nanousd_nchildren(proto) == 1);
+        ASSERT(nanousd_stage_prototype(stage, -1) == NULL);
+        ASSERT(nanousd_stage_prototype(stage, 1) == NULL);
+        NanousdPrim same = nanousd_priminprototype(proto);
+        ASSERT(same && nanousd_isprototype(same));
+        nanousd_freeprim(same);
+        nanousd_freeprim(proto);
+
+        NanousdPrim marker = nanousd_primpath(stage, "/Flattened_Prototype_1");
+        ASSERT(marker && strcmp(nanousd_typename(marker), "Scope") == 0);
+        nanousd_freeprim(marker);
+
+        const char* paths[] = {"/West", "/East"};
+        for (int j = 0; j < 2; ++j) {
+            int ok = 0;
+            NanousdPrim mount = nanousd_primpath(stage, paths[j]);
+            ASSERT(mount && nanousd_isinstance(mount));
+            ASSERT(nanousd_attribi(mount, "side", &ok) == j + 1 && ok);
+            ASSERT(nanousd_nchildren(mount) == 1);
+            NanousdPrim child = nanousd_child(mount, 0);
+            ASSERT(child && nanousd_isinstanceproxy(child));
+            nanousd_freeprim(child);
+            nanousd_freeprim(mount);
+
+            char path[64];
+            snprintf(path, sizeof(path), "%s/Assembly/Bolt", paths[j]);
+            NanousdPrim bolt = nanousd_primpath(stage, path);
+            ASSERT(bolt && nanousd_isinstanceproxy(bolt));
+            ASSERT(nanousd_attribd(bolt, "size", &ok) == 5.0 && ok);
+            ASSERT(nanousd_attribarraylen(bolt, "points") == 2);
+            NanousdPrim body = nanousd_priminprototype(bolt);
+            ASSERT(body && nanousd_isinprototype(body));
+            ASSERT(nanousd_attribarraylen(body, "points") == 2);
+            if (roundtrip) {
+                NanousdPrim shared[] = {bolt, body};
+                for (int k = 0; k < 2; ++k) {
+                    ASSERT(!nanousd_set_attribd(shared[k], "size", 6.0));
+                    ASSERT(!nanousd_create_rel(shared[k], "drive"));
+                    ASSERT(!nanousd_set_prim_metadatas(shared[k], "documentation", "edit"));
+                    ASSERT(nanousd_attribd(shared[k], "size", &ok) == 5.0 && ok);
+                }
+            }
+            nanousd_freeprim(body);
+            snprintf(path, sizeof(path), "%s/Assembly", paths[j]);
+            ASSERT(nanousd_nreltargets(bolt, "owner") == 1);
+            ASSERT_STR_EQ(nanousd_reltarget(bolt, "owner", 0), path);
+            nanousd_freeprim(bolt);
+        }
+        if (!roundtrip || i == 3) break;
+
+        const char* tmp = tmp_path(files[i]);
+        remove(tmp);
+        ASSERT(writers[i](stage, tmp));
+        nanousd_close(stage);
+        stage = nanousd_open(tmp);
+        ASSERT(stage && nanousd_isvalid(stage));
+    }
+    nanousd_close(stage);
+    if (roundtrip) {
+        for (int i = 0; i < 3; ++i) remove(tmp_path(files[i]));
+    }
+    TEST_PASS();
+}
+
 static void test_prototype_nav(void) {
     NanousdStage stage = nanousd_open("tests/composition/instancing_root.usda");
     ASSERT(nanousd_isvalid(stage));
@@ -6422,6 +6623,19 @@ static void test_variant_nested_expansion(void) {
     NanousdPrim two = nanousd_childname(number, "two");
     ASSERT(two == NULL);
 
+    /* Sets nested on the same prim can use an outer selection again. */
+    NanousdPrim direct = nanousd_primpath(stage, "/DirectlyNestedVariants");
+    ASSERT(direct != NULL);
+    NanousdPrim sphere = nanousd_childname(direct, "anim_spooky_sphere");
+    ASSERT(sphere != NULL);
+    NanousdPrim nested = nanousd_childname(direct, "anim_spooky_anim_sphere");
+    ASSERT(nested != NULL);
+    ASSERT(nanousd_childname(direct, "anim_default_cone") == NULL);
+    ASSERT(nanousd_childname(direct, "render_spooky_cylinder") == NULL);
+
+    nanousd_freeprim(nested);
+    nanousd_freeprim(sphere);
+    nanousd_freeprim(direct);
     nanousd_freeprim(two);  /* NULL-safe */
     nanousd_freeprim(one);
     nanousd_freeprim(number);
@@ -7970,6 +8184,16 @@ static void test_asset_resolve_uri_passthrough(void) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    if (argc == 2 && strcmp(argv[1], "--read-arrays") == 0) {
+        test_foundational_type_names();
+        test_array_time_samples();
+        return g_tests_failed > 0 ? 1 : 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--read-instances") == 0) {
+        test_specifier_class_reachable();
+        test_shared_geometry(0);
+        return g_tests_failed > 0 ? 1 : 0;
+    }
     if (argc > 1) {
         g_usda_dir = argv[1];
     }
@@ -8205,6 +8429,7 @@ int main(int argc, char** argv) {
     printf("\n--- Instancing ---\n");
     test_isinstance();
     test_prototype_nav();
+    test_shared_geometry(1);
     test_semantic_traversal_and_composition_queries();
     test_nested_ref_instancing_shares_prototype();
     test_repeated_instanceable_reference_children();

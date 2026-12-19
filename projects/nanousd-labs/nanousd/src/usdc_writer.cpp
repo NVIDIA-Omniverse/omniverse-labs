@@ -47,93 +47,24 @@ namespace nanousd {
 namespace {
 
 // ---------------------------------------------------------------
-// LZ4 block compressor — simple store-as-literal fallback.
-// The spec only requires LZ4 *decompression* compatibility.
-// We implement a minimal LZ4 block *encoder* that produces valid
-// LZ4 blocks that any LZ4 decoder can handle.  We use the
-// "all-literal" encoding: each block is one or more copy-commands
-// with no back-references.  This is valid LZ4 and keeps the writer
-// simple while producing files the parser can read.
-//
-// LZ4 block format (one sequence):
-//   token byte: high nibble = literal len, low nibble = match len - 4
-//   if literal len >= 15: extra bytes summed until < 255
-//   literal bytes
-//   (match offset, match len — omitted for final sequence)
+// Crate single-block compression (spec 16.3.7.1). An LZ4 sequence
+// without a match must be the last sequence, so emit one literal run.
+// The length extends with as many 255 bytes as necessary, followed
+// by a byte smaller than 255. Even an empty block needs a token.
 // ---------------------------------------------------------------
 
-// Encode `src` as a literal-only LZ4 block into `dst`.
-// Returns number of bytes written.  dst must be large enough
-// (safe upper bound: srcLen + srcLen/255 + 16).
-static size_t Lz4EncodeBlock(const uint8_t* src, size_t srcLen,
-                              uint8_t* dst, size_t dstCapacity) {
-    // We emit one big literal sequence (possibly split into 65535-byte chunks
-    // so that the literal length field never needs more than a few extra bytes).
-    size_t outPos = 0;
-    size_t inPos  = 0;
-
-    while (inPos < srcLen) {
-        size_t remaining  = srcLen - inPos;
-        // Each sequence can hold up to 65535 + 15 literals, but to keep it
-        // simple we cap at 65535 bytes per sequence.
-        size_t litLen = remaining > 65535u ? 65535u : remaining;
-
-        // Token byte
-        uint8_t tokenHigh = (litLen >= 15) ? 15 : static_cast<uint8_t>(litLen);
-        if (outPos + 1 > dstCapacity) return 0;
-        dst[outPos++] = static_cast<uint8_t>(tokenHigh << 4);
-
-        // Extra literal length bytes
-        if (litLen >= 15) {
-            size_t extra = litLen - 15;
-            while (extra >= 255) {
-                if (outPos + 1 > dstCapacity) return 0;
-                dst[outPos++] = 255;
-                extra -= 255;
-            }
-            if (outPos + 1 > dstCapacity) return 0;
-            dst[outPos++] = static_cast<uint8_t>(extra);
-        }
-
-        // Literal data
-        if (outPos + litLen > dstCapacity) return 0;
-        std::memcpy(dst + outPos, src + inPos, litLen);
-        outPos += litLen;
-        inPos  += litLen;
-
-        // For all sequences except the final one we must emit a match.
-        // Since we don't have a final match anyway (LZ4 spec: last sequence
-        // has no match) this is only needed for intermediate sequences.
-        // However, because we're producing single-literal sequences of ≤65535
-        // bytes we only ever produce one sequence for reasonable files, so we
-        // just let the loop handle it.  The loop will exit after one iteration
-        // in the common case.
-    }
-
-    return outPos;
-}
-
-// Encode `data` into a "chunked LZ4" buffer as expected by the parser's
-// Lz4DecompressChunked: first byte = 0 (single-block mode), then LZ4 block.
 static std::vector<uint8_t> MakeLz4ChunkedBuffer(const uint8_t* data,
                                                   size_t dataLen) {
-    size_t maxEncoded = dataLen + dataLen / 255 + 32;
-    std::vector<uint8_t> encoded(maxEncoded);
-    size_t encLen = Lz4EncodeBlock(data, dataLen,
-                                   encoded.data(), maxEncoded);
-    if (encLen == 0 && dataLen > 0) {
-        // Should not happen; fall back to uncompressible copy
-        // (shouldn't occur in practice)
-        encoded.resize(dataLen + 1);
-        encoded[0] = 0;
-        std::memcpy(encoded.data() + 1, data, dataLen);
-        return encoded;
-    }
-    // Prepend the chunk-indicator byte (0 = single block)
     std::vector<uint8_t> result;
-    result.reserve(1 + encLen);
-    result.push_back(0);
-    result.insert(result.end(), encoded.begin(), encoded.begin() + encLen);
+    result.reserve(dataLen + dataLen / 255 + 3);
+    result.push_back(0);  // single block
+    result.push_back(static_cast<uint8_t>(std::min<size_t>(dataLen, 15) << 4));
+    if (dataLen >= 15) {
+        size_t extra = dataLen - 15;
+        result.insert(result.end(), extra / 255, uint8_t(255));
+        result.push_back(static_cast<uint8_t>(extra % 255));
+    }
+    if (dataLen) result.insert(result.end(), data, data + dataLen);
     return result;
 }
 
@@ -145,6 +76,9 @@ template <typename IntT>
 static std::vector<uint8_t> EncodeCompressedInts(const std::vector<IntT>& values) {
     using SignedT = typename std::make_signed<IntT>::type;
     size_t n = values.size();
+
+    // An empty table has no common delta. Its decompressed size is zero.
+    if (!n) return MakeLz4ChunkedBuffer(nullptr, 0);
 
     // Convert to delta array
     std::vector<SignedT> deltas(n);
@@ -250,15 +184,6 @@ static std::vector<uint8_t> EncodeCompressedInts(const std::vector<IntT>& values
 template <typename IntT>
 static void WriteCompressedInts(std::vector<uint8_t>& out,
                                 const std::vector<IntT>& values) {
-    if (values.empty()) {
-        // Write compressed size = 0 (but we still need valid LZ4 data)
-        // The parser checks CanRead(compressedSize) first, so size=0 is fine.
-        uint64_t zero = 0;
-        uint8_t buf[8];
-        std::memcpy(buf, &zero, 8);
-        out.insert(out.end(), buf, buf + 8);
-        return;
-    }
     std::vector<uint8_t> compressed = EncodeCompressedInts(values);
     uint64_t compSize = compressed.size();
     uint8_t buf[8];
@@ -345,7 +270,7 @@ enum class CrateTypeId : uint8_t {
     UnregisteredValue = 53, UnregisteredValueListOp = 54,
     PayloadListOp = 55,
     TimeCode = 56, PathExpression = 57,
-    Relocates = 58, Splines = 59,
+    Relocates = 58, Splines = 59, Duration = 61,
 };
 
 // Bit flags (spec 16.3.9)
@@ -500,7 +425,7 @@ private:
     FieldSetTable fieldSets_;
     std::vector<SpecEntry> specs_;
 
-    // Separately buffered value data (for offset-encoded values)
+    // Write values directly into the file so nested offsets are absolute too.
     BinaryWriter valueData_;
 
     // Crate version selected during collection. The spec minimum writable
@@ -512,6 +437,8 @@ private:
         Double = 1,
         Float = 2,
         Half = 3,
+        TimeCode = 4,
+        Duration = 5,
     };
 
     void RequireCrateMinor(uint8_t minor) {
@@ -520,6 +447,9 @@ private:
 
     void RequireCrateType(CrateTypeId type) {
         switch (type) {
+            case CrateTypeId::Duration:
+                RequireCrateMinor(16);
+                break;
             case CrateTypeId::TimeCode:
                 RequireCrateMinor(9);
                 break;
@@ -547,6 +477,8 @@ private:
             }
         }
 
+        if (typeName == "timecode") return SplineCrateDataType::TimeCode;
+        if (typeName == "duration") return SplineCrateDataType::Duration;
         if (typeName == "half") return SplineCrateDataType::Half;
         if (typeName == "float") return SplineCrateDataType::Float;
         return SplineCrateDataType::Double;
@@ -695,7 +627,7 @@ private:
         }
         if (!propChildNames.empty()) {
             fieldIndices.push_back(
-                CollectSyntheticTokenVectorField("propertyChildren", propChildNames));
+                CollectSyntheticTokenVectorField("properties", propChildNames));
         }
 
         // Iterate authored fields, but skip any authored primChildren /
@@ -706,9 +638,10 @@ private:
         // accept the synthesised one but spec semantics say a fieldset must
         // not have duplicate field names.
         static const Token kPrimChildren("primChildren");
-        static const Token kPropChildren("propertyChildren");
+        static const Token kProperties("properties");
         for (const auto& [name, val] : spec.GetFields()) {
-            if (name == kPrimChildren || name == kPropChildren) continue;
+            if (name == kPrimChildren || name == kProperties ||
+                name == FieldNames::propertyChildren) continue;
             std::string nameStr(name);
             if (diag) std::fprintf(stderr, "  field='%s'\n", nameStr.c_str());
             // Some fields need special mapping back from the in-memory repr
@@ -748,7 +681,13 @@ private:
         if (fieldName == FieldNames::spline.GetString()) {
             splineDataType = SplineDataTypeFromSpec(spec);
         }
-        uint64_t valRep = EncodeValueRep(fieldName, val, splineDataType);
+        // A generic string setter or an older layer can supply a string.
+        // The stage up axis is a token in a crate.
+        const auto* axis = spec.GetType() == SpecType::Layer && fieldName == "upAxis"
+            ? val.Get<String>() : nullptr;
+        uint64_t valRep = axis
+            ? MakeInlinedRep(CrateTypeId::Token, tokens_.AddOrGet(*axis))
+            : EncodeValueRep(fieldName, val, splineDataType);
         FieldEntry fe{tokIdx, valRep};
         uint32_t idx = static_cast<uint32_t>(fields_.fields.size());
         fields_.fields.push_back(fe);
@@ -802,6 +741,7 @@ private:
             case TypeId::Token:    return CrateTypeId::Token;
             case TypeId::Asset:    return CrateTypeId::Asset;
             case TypeId::TimeCode: return CrateTypeId::TimeCode;
+            case TypeId::Duration: return CrateTypeId::Duration;
             case TypeId::Half2:    return CrateTypeId::Half2;
             case TypeId::Half3:    return CrateTypeId::Half3;
             case TypeId::Half4:    return CrateTypeId::Half4;
@@ -845,6 +785,11 @@ private:
 
         // --- Handle arrays ---
         if (val.IsArray()) {
+            if (fieldName == "primOrder" || fieldName == "propertyOrder") {
+                if (const auto* names = val.Get<std::vector<String>>()) {
+                    return EncodeTokenVector(std::vector<Token>(names->begin(), names->end()));
+                }
+            }
             return EncodeArrayRep(tid, val);
         }
 
@@ -856,8 +801,7 @@ private:
             }
             // From Spec::SetSpecifier -> stored as Int
         }
-        // "variability" from the parser: stored as string "uniform"/"varying"
-        // but on write we need to emit as CrateTypeId::Variability
+        // Accept the legacy string encoding as well as Spec::SetVariability.
         if (fieldName == "variability") {
             uint32_t v = 0; // Varying
             if (auto* s = val.Get<String>()) {
@@ -953,20 +897,22 @@ private:
                 uint32_t ti = v ? tokens_.AddOrGet(*v) : 0u;
                 return MakeInlinedRep(CrateTypeId::Asset, ti);
             }
-            case TypeId::TimeCode: {
+            case TypeId::TimeCode:
+            case TypeId::Duration: {
+                // Neither type admits an inline float.
                 auto* v = val.Get<Double>();
-                if (v) {
-                    float f = static_cast<float>(*v);
-                    if (static_cast<double>(f) == *v) {
-                        uint32_t bits = 0;
-                        std::memcpy(&bits, &f, 4);
-                        return MakeInlinedRep(CrateTypeId::TimeCode, bits);
-                    }
-                }
-                return EncodeOffsetTimeCode(v ? *v : 0.0);
+                return EncodeOffsetDouble(v ? *v : 0.0, TypeIdToCrateTypeId(tid));
+            }
+            case TypeId::Half2: {
+                // Two binary16 components fit in the 32-bit inline payload.
+                auto* v = val.Get<GfVec2h>();
+                uint32_t bits = v ? (*v)[0].bits | (uint32_t((*v)[1].bits) << 16) : 0;
+                return MakeInlinedRep(CrateTypeId::Half2, bits);
             }
             case TypeId::Dictionary: {
                 auto* v = val.Get<Dictionary>();
+                if (v && fieldName == "timeSamples")
+                    return EncodeTimeSamples(*v);
                 if (!v || v->empty()) {
                     // Empty dictionary: inlined (spec 16.3.9.1)
                     return MakeInlinedRep(CrateTypeId::Dictionary, 0);
@@ -988,11 +934,11 @@ private:
     }
 
     // Encode a Double at an offset
-    uint64_t EncodeOffsetDouble(double v) {
+    uint64_t EncodeOffsetDouble(double v, CrateTypeId type = CrateTypeId::Double) {
         valueData_.Align8();
         size_t offset = valueData_.Pos();
         valueData_.WriteF64(v);
-        return MakeOffsetRep(CrateTypeId::Double, offset);
+        return MakeOffsetRep(type, offset);
     }
 
     uint64_t EncodeOffsetInt64(int64_t v) {
@@ -1009,13 +955,6 @@ private:
         return MakeOffsetRep(CrateTypeId::UInt64, offset);
     }
 
-    uint64_t EncodeOffsetTimeCode(double v) {
-        valueData_.Align8();
-        size_t offset = valueData_.Pos();
-        valueData_.WriteF64(v);
-        return MakeOffsetRep(CrateTypeId::TimeCode, offset);
-    }
-
     uint64_t EncodeOffsetDictionary(const Dictionary& dict) {
         valueData_.Align8();
         size_t offset = valueData_.Pos();
@@ -1023,7 +962,7 @@ private:
         return MakeOffsetRep(CrateTypeId::Dictionary, offset);
     }
 
-    // Spline byte-stream helpers for Crate v0.12.0.
+    // Spline byte streams start at Crate v0.12.0.
     static uint8_t EncodeSplineCurveType(CurveType curveType) {
         return curveType == CurveType::Hermite ? 1u : 0u;
     }
@@ -1077,8 +1016,19 @@ private:
         size_t offset = valueData_.Pos();
 
         BinaryWriter splineBytes;
-        const uint8_t firstFlags =
-            0x01u
+        uint8_t version = 1;
+        if (dataType == SplineCrateDataType::Duration) {
+            version = 4;
+            RequireCrateMinor(16);
+        } else if (dataType == SplineCrateDataType::TimeCode ||
+                   s.preLoopBoundary || s.postLoopBoundary) {
+            version = 3;
+            RequireCrateMinor(15);
+        } else if (s.HasTangentAlgorithms()) {
+            version = 2;
+            RequireCrateMinor(13);
+        }
+        const uint8_t firstFlags = version
             | static_cast<uint8_t>(static_cast<uint8_t>(dataType) << 4)
             | static_cast<uint8_t>(EncodeSplineCurveType(s.curveType) << 7);
         splineBytes.WriteU8(firstFlags);
@@ -1090,6 +1040,11 @@ private:
                 EncodeSplineExtrapolation(s.postExtrapolationMode) << 3)
             | static_cast<uint8_t>(hasLoop ? 0x40u : 0u);
         splineBytes.WriteU8(secondFlags);
+        if (version > 2) {
+            splineBytes.WriteU8((s.preLoopBoundary ? 1u : 0u) | (s.postLoopBoundary ? 2u : 0u));
+            if (s.preLoopBoundary) splineBytes.WriteF64(*s.preLoopBoundary);
+            if (s.postLoopBoundary) splineBytes.WriteF64(*s.postLoopBoundary);
+        }
 
         if (s.preExtrapolationMode == ExtrapolationMode::Sloped) {
             splineBytes.WriteF64(s.preExtrapolationSlope);
@@ -1111,7 +1066,7 @@ private:
         splineBytes.WriteU32(static_cast<uint32_t>(s.knots.size()));
 
         for (const auto& k : s.knots) {
-            const bool dualValued = k.preValue != k.value;
+            const bool dualValued = k.IsDual();
             uint8_t knotFlags = 0;
             if (dualValued) knotFlags |= 0x01u;
             knotFlags |= static_cast<uint8_t>(
@@ -1131,41 +1086,65 @@ private:
             }
             WriteSplineTypedValue(splineBytes, dataType, k.preTangentSlope);
             WriteSplineTypedValue(splineBytes, dataType, k.postTangentSlope);
+            if (version > 1) {
+                splineBytes.WriteU8(static_cast<uint8_t>(k.preAlgorithm) |
+                    (static_cast<uint8_t>(k.postAlgorithm) << 4));
+            }
         }
 
         valueData_.WriteU64(static_cast<uint64_t>(splineBytes.data.size()));
         valueData_.WriteBytes(splineBytes.data.data(), splineBytes.data.size());
-        valueData_.WriteU64(0);  // per-knot custom data count
+        const auto hasData = [](const SplineKnot& k) {
+            return k.customData && !k.customData->empty();
+        };
+        valueData_.WriteU64(std::count_if(s.knots.begin(), s.knots.end(), hasData));
+        for (const auto& k : s.knots) {
+            if (!hasData(k)) continue;
+            valueData_.WriteF64(k.time);
+            WriteDictionaryAt(*k.customData);
+        }
         return MakeOffsetRep(CrateTypeId::Splines, offset);
     }
 
-    // Write a dictionary into valueData_ at current position (spec 16.3.10.19)
+    // Each dictionary entry stores a string index and a relative jump
+    // over any out-of-line data to the value representation. The next
+    // key follows that representation.
     void WriteDictionaryAt(const Dictionary& dict) {
-        struct PendingValue {
-            size_t offsetFieldPos;
-            const Value* value;
-        };
-        std::vector<PendingValue> pending;
-        pending.reserve(dict.size());
+        valueData_.WriteU64(dict.size());
+        for (const auto& [key, value] : dict) {
+            valueData_.WriteU32(strings_.AddOrGet(key, tokens_));
+            size_t jump = valueData_.Pos();
+            valueData_.WriteU64(0);
+            uint64_t rep = EncodeValueRep("", value);
+            valueData_.PatchU64(jump, valueData_.Pos() - jump);
+            valueData_.WriteU64(rep);
+        }
+    }
 
-        valueData_.WriteU64(static_cast<uint64_t>(dict.size()));
-        for (const auto& [key, val] : dict) {
-            uint32_t tokIdx = tokens_.AddOrGet(key);
-            valueData_.WriteU32(tokIdx);
-            size_t offsetFieldPos = valueData_.Pos();
-            valueData_.WriteI64(0);
-            pending.push_back({offsetFieldPos, &val});
+    uint64_t EncodeTimeSamples(const Dictionary& samples) {
+        // Keys are strings in a layer. The crate pairs a sorted vector of
+        // numeric sample times with a vector of value representations.
+        std::map<double, uint64_t> values;
+        for (const auto& [key, value] : samples) {
+            const double time = std::stod(key);
+            if (!std::isfinite(time)) throw std::runtime_error("Invalid sample time");
+            values[time] = EncodeValueRep("", value);
         }
 
-        for (const auto& item : pending) {
-            uint64_t valRep = EncodeValueRep("", *item.value);
-            size_t valueRepPos = valueData_.Pos();
-            valueData_.WriteU64(valRep);
-            int64_t patchedOffset = static_cast<int64_t>(valueRepPos) -
-                                     static_cast<int64_t>(item.offsetFieldPos);
-            std::memcpy(valueData_.data.data() + item.offsetFieldPos,
-                        &patchedOffset, 8);
-        }
+        valueData_.Align8();
+        size_t times = valueData_.Pos();
+        valueData_.WriteU64(values.size());
+        for (const auto& entry : values) valueData_.WriteF64(entry.first);
+
+        // Both payloads are already in the file. Each relative jump
+        // advances past itself to the corresponding representation.
+        size_t offset = valueData_.Pos();
+        valueData_.WriteU64(sizeof(uint64_t));
+        valueData_.WriteU64(MakeOffsetRep(CrateTypeId::DoubleVector, times));
+        valueData_.WriteU64(sizeof(uint64_t));
+        valueData_.WriteU64(values.size());
+        for (const auto& entry : values) valueData_.WriteU64(entry.second);
+        return MakeOffsetRep(CrateTypeId::TimeSamples, offset);
     }
 
     // Encode dimensioned scalar types (vec/quat/matrix) at offset
@@ -1184,8 +1163,6 @@ private:
     // Write raw scalar data (no header) into valueData_
     void WriteScalarData(TypeId tid, const Value& val) {
         switch (tid) {
-            case TypeId::Half2: if (auto* v = val.Get<GfVec2h>())
-                { valueData_.AppendT(v->data[0].bits); valueData_.AppendT(v->data[1].bits); } break;
             case TypeId::Half3: if (auto* v = val.Get<GfVec3h>())
                 { for (int i=0;i<3;++i) valueData_.AppendT(v->data[i].bits); } break;
             case TypeId::Half4: if (auto* v = val.Get<GfVec4h>())
@@ -1321,8 +1298,8 @@ private:
                 }
                 break;
             }
-            case TypeId::TimeCode: {
-                // TimeCode shares Double representation
+            case TypeId::TimeCode:
+            case TypeId::Duration: {
                 auto* arr = val.Get<std::vector<Double>>();
                 if (arr) valueData_.WriteBytes(arr->data(), arr->size() * 8);
                 break;
@@ -1484,7 +1461,9 @@ private:
         valueData_.WriteU8(header);
 
         auto writeRef = [this](const Reference& ref) {
-            uint32_t assetIdx = ref.assetPath ? strings_.AddOrGet(*ref.assetPath, tokens_) : 0u;
+            // Internal references use the empty string. Index zero may
+            // already belong to a different string in this crate.
+            uint32_t assetIdx = strings_.AddOrGet(ref.assetPath.value_or(""), tokens_);
             uint32_t primIdx = 0;
             if (ref.primPath) {
                 paths_.EnsureAncestors(*ref.primPath);
@@ -1519,6 +1498,7 @@ private:
         size_t offset = valueData_.Pos();
 
         uint8_t header = 0;
+        const auto* legacy = listOp.GetLegacyEdits();
         const auto& explicit_ = listOp.GetExplicitItems();
         const auto& prepend   = listOp.GetPrependedItems();
         const auto& append    = listOp.GetAppendedItems();
@@ -1526,6 +1506,8 @@ private:
         if (listOp.IsExplicit()) {
             header |= 0x02;
         } else {
+            if (legacy && !legacy->added.empty()) header |= 0x04;
+            if (legacy && !legacy->ordered.empty()) header |= 0x10;
             if (!prepend.empty()) header |= 0x20;
             if (!append.empty())  header |= 0x40;
             if (!deleted.empty()) header |= 0x08;
@@ -1544,9 +1526,11 @@ private:
         if (listOp.IsExplicit()) {
             writeItems(explicit_);
         } else {
+            if (header & 0x04) writeItems(legacy->added);
             if (!prepend.empty()) writeItems(prepend);
             if (!append.empty())  writeItems(append);
             if (!deleted.empty()) writeItems(deleted);
+            if (header & 0x10) writeItems(legacy->ordered);
         }
 
         return MakeOffsetRep(CrateTypeId::PathListOp, offset);
@@ -1700,86 +1684,27 @@ private:
     // Section writers
     // ---------------------------------------------------------------
 
-    // The value data (written during collection) needs to be placed in the
-    // output stream before the sections that reference it.  But since we
-    // write sections sequentially and the value offsets are absolute file
-    // offsets, we need to know the final layout.
-    //
-    // Strategy: we write value data into a separate BinaryWriter (valueData_)
-    // and then include it as the first section in the output, before TOKENS.
-    // The offsets in ValueReps are relative to the start of the file (position 0),
-    // so we need to know the base offset of the value data block.
-    //
-    // Simpler approach (used here): write the sections in order, and at the time
-    // of writing the sections we also inline the value data for each section.
-    // The valueData_ buffer is separate and its contents are appended to the
-    // output right before TOKENS, with a fixed base address.
-    //
-    // Actually the simplest correct approach: collect all values first (done above),
-    // but the offset-valued ValueReps point into the valueData_ buffer as if it
-    // starts at offset 0.  We need to add the base address of where we actually
-    // write valueData_ to each offset ValueRep.
-    //
-    // We handle this by:
-    //   1. Writing the header + bootstrap into the main `out` buffer.
-    //   2. Appending all value data (valueData_.data) right after the bootstrap.
-    //   3. Recording the base offset of valueData_ in the main stream.
-    //   4. Fixing up all ValueReps that have non-inlined, non-array-empty offsets.
-
-    // Base offset of value data in the final file (set during section writing)
-    size_t valueDataBase_ = 0;
-
-    // Re-encode field value reps with corrected offsets
-    void FixupValueRepOffsets() {
-        for (auto& fe : fields_.fields) {
-            uint64_t rep = fe.valueRep;
-            uint8_t flags = static_cast<uint8_t>((rep >> 56) & 0xFF);
-            bool isInlined = (flags & kFlagInlined) != 0;
-            bool isArray   = (flags & kFlagArray) != 0;
-
-            if (isInlined) continue;
-
-            uint64_t payload = rep & 0x0000FFFFFFFFFFFF;
-            if (isArray && payload == 0) continue;  // empty array
-
-            // Adjust offset by valueDataBase_
-            payload += static_cast<uint64_t>(valueDataBase_);
-            fe.valueRep = (rep & ~0x0000FFFFFFFFFFFFULL) | payload;
-        }
-    }
-
     std::vector<uint8_t> Write_Internal(const Layer& layer) {
-        // --- Collect all data ---
-        CollectLayer(layer);
-
-        BinaryWriter out;
+        auto& out = valueData_;
 
         // Header (spec 16.3.8.1)
         out.WriteBytes("PXR-USDC", 8);
         out.WriteU8(0);  // major
-        out.WriteU8(requiredMinor_);  // minor
+        const size_t minorPos = out.Pos();
+        out.WriteU8(0);  // collection determines the required minor version
         out.WriteU8(0);  // patch
         out.WriteU8(0); out.WriteU8(0); out.WriteU8(0); out.WriteU8(0); out.WriteU8(0);
 
         // Bootstrap (spec 16.3.8.3)
         size_t tocOffsetPos = out.Pos();
         out.WriteU64(0);  // TOC offset placeholder
-        out.WriteU64(0);  // reserved
+        // The bootstrap reserves eight 64-bit words after the TOC offset.
+        for (int i = 0; i < 8; ++i) out.WriteU64(0);
 
         // Value data block immediately after bootstrap
         out.Align8();
-        valueDataBase_ = out.Pos();
-
-        // Fix up all value rep offsets now that we know valueDataBase_
-        FixupValueRepOffsets();
-
-        // Also fix up dictionary offset references in valueData_ buffer
-        // (dictionary value pointers are already absolute within valueData_,
-        //  so we need to add valueDataBase_ to each dictionary value offset.)
-        FixupDictionaryOffsets();
-
-        // Append value data to output
-        out.WriteBytes(valueData_.data.data(), valueData_.data.size());
+        CollectLayer(layer);
+        out.data[minorPos] = requiredMinor_;
 
         // Sections
         struct SectionInfo { std::string name; uint64_t start, size; };
@@ -1846,37 +1771,6 @@ private:
         }
 
         return std::move(out.data);
-    }
-
-    // Fix up dictionary value offsets in valueData_ by adding valueDataBase_.
-    // This is complex to do generically, so instead we use a different strategy:
-    // dictionary values point to ValueReps, and those ValueReps are also in valueData_.
-    // Since all offsets are absolute file offsets, we scan valueData_ for any
-    // dictionary-type entries and fix their offsets.
-    //
-    // Simpler approach: instead of trying to patch dictionaries in-place,
-    // we re-encode them.  But that creates a chicken-and-egg problem.
-    //
-    // Cleanest solution: record the positions of all "offset fields" in valueData_
-    // during encoding and patch them in a second pass.
-    //
-    // For this implementation, we track dict offset patch positions separately.
-    struct OffsetPatch {
-        size_t pos;   // position in valueData_ of the int64 offset field
-    };
-    std::vector<OffsetPatch> dictOffsetPatches_;
-
-    void FixupDictionaryOffsets() {
-        // Each dictOffsetPatch_ records a position in valueData_ where an int64
-        // signed offset needs to be adjusted.
-        // The offset at patch.pos currently encodes (targetPos - (patch.pos + 8))
-        // where targetPos is in valueData_-space.
-        // After adding valueDataBase_, the offset becomes:
-        // (targetPos + valueDataBase_) - (patch.pos + 8 + valueDataBase_)
-        // = targetPos - (patch.pos + 8)
-        // ... which is unchanged!  The relative offsets don't need fixing.
-        // Dictionary offsets are relative, so they are already correct.
-        (void)dictOffsetPatches_;
     }
 
     // Tokens section (spec 16.3.8.4.1)

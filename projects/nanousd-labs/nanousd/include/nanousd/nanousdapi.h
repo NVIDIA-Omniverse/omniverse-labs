@@ -57,7 +57,7 @@ typedef struct NanousdFlatPrim_s {
     const char* path;
     const char* type_name;
     int         parent_index;
-    int         depth;
+    int         depth;         /* Number of path elements. Root prims have depth 1. */
     int         flags;
 } NanousdFlatPrim;
 
@@ -189,6 +189,8 @@ NANOUSD_API int          nanousd_set_stage_metadata_token(NanousdStage stage, co
  * Prim traversal
  * ============================================================ */
 
+/* Indexed and flat scene traversal skip classes and their descendants.
+ * Class prims remain available through nanousd_primpath. */
 NANOUSD_API int          nanousd_nprims(NanousdStage stage);
 NANOUSD_API NanousdPrim    nanousd_prim(NanousdStage stage, int index);
 NANOUSD_API NanousdPrim    nanousd_primpath(NanousdStage stage, const char* path);
@@ -196,7 +198,8 @@ NANOUSD_API NanousdPrim    nanousd_defaultprim(NanousdStage stage);
 
 /* Fill a flat depth-first snapshot of composed stage prims.
  * Instance prims are expanded with display-path instance proxy records flagged
- * with NANOUSD_FLAT_PRIM_INSTANCE_PROXY.
+ * with NANOUSD_FLAT_PRIM_INSTANCE_PROXY. A proxy that is itself an instance
+ * also has NANOUSD_FLAT_PRIM_INSTANCE.
  * Returns the total record count. If out is NULL or max_count is 0, only the
  * count is returned. String pointers are owned by the stage and remain valid
  * until nanousd_close() or a composition-changing authoring call. */

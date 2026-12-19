@@ -32,48 +32,83 @@ double BezierScalar(double u, double p0, double p1, double p2, double p3) {
     return um*um*um*p0 + 3.0*um*um*u*p1 + 3.0*um*u*u*p2 + u*u*u*p3;
 }
 
-double SolveBezierU(double t, double t0, double t1, double t2, double t3) {
-    if (t <= t0) return 0.0;
-    if (t >= t3) return 1.0;
-    double lo = 0.0, hi = 1.0;
-    for (int i = 0; i < 64; ++i) {
-        double mid = 0.5 * (lo + hi);
-        double tm = BezierScalar(mid, t0, t1, t2, t3);
-        if (tm < t) lo = mid;
-        else        hi = mid;
-        if (hi - lo < 1e-12) break;
+// Find the zero of the time cubic in [0,1]. Cardano's formula matches
+// OpenUSD Ts on near-vertical segments where tiny changes to the time
+// polynomial noticeably alter the evaluated value.
+double SolveBezierU(double t0, double t1, double t2, double t3) {
+    const double a = -t0 + 3*t1 - 3*t2 + t3;
+    const double b = 3*t0 - 6*t1 + 3*t2;
+    const double c = 3*t1 - 3*t0;
+    constexpr double eps = 1e-10;
+    auto closer = [](double x, double y) {
+        return std::abs(x - 0.5) <= std::abs(y - 0.5) ? x : y;
+    };
+    if (std::abs(a) <= eps) {
+        if (std::abs(b) <= eps) return std::abs(c) <= eps ? 0 : -t0 / c;
+        const double root = std::sqrt(std::max(0., c*c - 4*b*t0));
+        return closer((-c - root)/(2*b), (-c + root)/(2*b));
     }
-    return 0.5 * (lo + hi);
+    // Substitute u = x - B/3 to obtain x^3 + 3*p*x + 2*q = 0.
+    const double B = b/a, C = c/a, D = t0/a;
+    const double p = ((3*C - B*B)/3)/3;
+    const double q = (2*B*B*B - 9*B*C + 27*D)/54;
+    const double det = q*q + p*p*p;
+    if (det > 0) {
+        const double r = std::sqrt(det);
+        return std::cbrt(r - q) - std::cbrt(r + q) - B/3;
+    }
+    if (det == 0) {
+        const double r = std::cbrt(q);
+        return closer(-2*r - B/3, r - B/3);
+    }
+    const double r = std::sqrt(-p*p*p);
+    const double angle = std::acos(std::clamp(-q/r, -1., 1.));
+    const double tau = 2 * std::acos(-1.);
+    const double radius = 2 * std::cbrt(r);
+    auto root = [&](int i) { return radius * std::cos((angle + i*tau) / 3) - B/3; };
+    return closer(closer(root(0), root(1)), root(2));
 }
 
-// Cubic Bezier segment with anti-regression (§12.5.3.5). If the
-// combined tangent widths would push the curve to double back in
-// time (preWidth + postWidth > dt), scale both proportionally so
-// their sum equals dt — tangent directions are preserved, only
-// lengths shrink, which keeps T(u) monotonic without changing the
-// author's intent more than necessary.
+// Overlapping handles can still trace monotone time. Only shorten a
+// regressive pair. The limiting cubic has a double root of T'(u).
+// Use the width ratio and tolerances from the OpenUSD Ts keep-ratio
+// rule (pxr/base/ts/regressionPreventer.cpp).
+void LimitWidths(double span, double& left, double& right) {
+    if (left <= span && right <= span) return;
+    constexpr double readMargin = 1e-6, writeMargin = 1e-5;
+    const double a = left / span + readMargin;
+    const double b = right / span + readMargin;
+    if (a*a + a*b + b*b - 2*(a+b) + 1 <= 0) return;
+    if (std::min(left, right) < readMargin * span) {
+        if (left > right) left = span * (1 - writeMargin);
+        else right = span * (1 - writeMargin);
+        return;
+    }
+    const double ratio = std::min(left, right) / std::max(left, right);
+    const double scale = (1 + std::sqrt(ratio) + ratio) / (1 + ratio + ratio*ratio);
+    const double longer = (scale - writeMargin) * span;
+    const double shorter = (ratio * scale - writeMargin) * span;
+    const bool leftLonger = left > right;
+    left = leftLonger ? longer : shorter;
+    right = leftLonger ? shorter : longer;
+}
+
 double EvaluateBezierSegment(const SplineKnot& a, const SplineKnot& b,
                               double time) {
     const double dt = b.time - a.time;
+    if (dt <= 0.0) return a.value;
     double postW = a.postTangentWidth;
-    double preW  = b.preTangentWidth;
-    if (dt > 0.0 && postW + preW > dt) {
-        const double scale = dt / (postW + preW);
-        postW *= scale;
-        preW  *= scale;
-    }
-
-    const double t0 = a.time;
-    const double t3 = b.time;
-    const double t1 = a.time + postW;
-    const double t2 = b.time - preW;
+    double preW = b.preTangentWidth;
+    LimitWidths(dt, postW, preW);
 
     const double v0 = a.value;
     const double v3 = b.preValue;
     const double v1 = v0 + a.postTangentSlope * postW;
     const double v2 = v3 - b.preTangentSlope  * preW;
 
-    double u = SolveBezierU(time, t0, t1, t2, t3);
+    // Center the four control times on the query before evaluating them.
+    const double u = std::clamp(SolveBezierU(a.time - time, a.time + postW - time,
+                                             b.time - preW - time, b.time - time), 0., 1.);
     return BezierScalar(u, v0, v1, v2, v3);
 }
 
@@ -105,21 +140,10 @@ double EvaluateHermiteSegment(const SplineKnot& a, const SplineKnot& b,
 // `none` interp segments.
 // ------------------------------------------------------------
 
-std::optional<double> EvaluateInRange(const Spline& spline, double time) {
-    const auto& knots = spline.knots;
-
-    // Largest index i with knots[i].time <= time. Scans all knots so
-    // an exact-on-last-knot query lands on the final knot itself.
-    size_t i = 0;
-    for (size_t k = 0; k < knots.size(); ++k) {
-        if (knots[k].time <= time) i = k;
-    }
-    // Right-continuous at knots.
-    if (time == knots[i].time) return knots[i].value;
-    if (i + 1 >= knots.size()) return knots[i].value;
-
-    const SplineKnot& a = knots[i];
-    const SplineKnot& b = knots[i + 1];
+std::optional<double> SampleSegment(CurveType type, const SplineKnot& a,
+                                    const SplineKnot& b, double time) {
+    if (time == b.time && a.nextInterpolationMode != InterpolationMode::None)
+        return a.nextInterpolationMode == InterpolationMode::Held ? a.value : b.preValue;
     switch (a.nextInterpolationMode) {
     case InterpolationMode::None:
         return std::nullopt;
@@ -132,7 +156,7 @@ std::optional<double> EvaluateInRange(const Spline& spline, double time) {
         return a.value + (b.preValue - a.value) * u;
     }
     case InterpolationMode::Curve:
-        if (spline.curveType == CurveType::Hermite) {
+        if (type == CurveType::Hermite) {
             return EvaluateHermiteSegment(a, b, time);
         }
         return EvaluateBezierSegment(a, b, time);
@@ -140,166 +164,159 @@ std::optional<double> EvaluateInRange(const Spline& spline, double time) {
     return std::nullopt;
 }
 
-// ------------------------------------------------------------
-// Inner loops (§12.5.3.4.2) — fold `time` into the proto range if it
-// falls in the numPreLoops copies before protoStart or the
-// numPostLoops copies after protoEnd. valueOffset accumulates per
-// copy for seamless joins (or whatever the author specified).
-// ------------------------------------------------------------
+// An inner loop echoes [protoStart, protoEnd), including a final copy
+// of the first knot. Resolve extrapolation against this expanded range
+// before looking up the two bracketing knots. Never allocate the echoes.
+class CurveView {
+    using Knots = std::vector<SplineKnot>;
+    using Iter = Knots::const_iterator;
+    const Spline& s;
+    const Knots& knots;
+    const LoopParameters& loop;
+    const double span;
+    Iter proto;
+    double begin = 0, end = 0;
 
-struct InnerFold {
-    double effectiveTime;  // remapped time inside [protoStart, protoEnd)
-    double valueDelta;     // add to the evaluated value
+    Iter Lower(double time) const {
+        return std::lower_bound(knots.begin(), knots.end(), time,
+            [](const SplineKnot& k, double t) { return k.time < t; });
+    }
+
+    SplineKnot Echo(const SplineKnot& source, double iteration) const {
+        SplineKnot k = source;
+        k.time += iteration * span;
+        k.value += iteration * loop.valueOffset;
+        k.preValue += iteration * loop.valueOffset;
+        return k;
+    }
+
+    std::optional<double> InRange(double time, bool left) const {
+        const bool looping = proto != knots.end();
+        if (looping && time >= begin && time <= end && !(left && time == begin)) {
+            const double copy = std::floor((time - loop.protoStart) / span);
+            const double t = std::clamp(time - copy * span, loop.protoStart, loop.protoEnd);
+            const double offset = copy * loop.valueOffset;
+            if (left && t == loop.protoStart) return proto->preValue + offset;
+            auto right = Lower(t);
+            if (right == knots.end() || right->time >= loop.protoEnd) {
+                auto value = SampleSegment(s.curveType, *(Lower(loop.protoEnd) - 1),
+                                           Echo(*proto, 1), t);
+                if (value) *value += offset;
+                return value;
+            }
+            if (right <= proto || (right->time == t && !left)) {
+                if (right->nextInterpolationMode == InterpolationMode::None)
+                    return std::nullopt;
+                return right->value + offset;
+            }
+            auto value = SampleSegment(s.curveType, *(right - 1), *right, t);
+            if (value) *value += offset;
+            return value;
+        }
+
+        auto right = Lower(time);
+        if (looping && time <= begin && (right == knots.end() || right->time >= begin)) {
+            const auto first = Echo(*proto, -double(loop.numPreLoops));
+            if (right == knots.begin()) return first.preValue;
+            return SampleSegment(s.curveType, *(right - 1), first, time);
+        }
+        if (right == knots.end()) return knots.back().value;
+        if (right->time == time && !left) {
+            if (right + 1 != knots.end() &&
+                right->nextInterpolationMode == InterpolationMode::None) return std::nullopt;
+            return right->value;
+        }
+        if (right == knots.begin()) return right->preValue;
+        if (looping && time > end && (right - 1)->time <= end)
+            return SampleSegment(s.curveType, Echo(*proto, loop.numPostLoops + 1.0), *right, time);
+        return SampleSegment(s.curveType, *(right - 1), *right, time);
+    }
+
+    double EdgeSlope(bool pre, const SplineKnot& edge, bool echoed) const {
+        if (edge.IsDual()) return 0;
+        SplineKnot adjacent;
+        if (echoed && pre) {
+            const double n = -double(loop.numPreLoops);
+            adjacent = (proto + 1 != knots.end() && (proto + 1)->time < loop.protoEnd)
+                ? Echo(*(proto + 1), n) : Echo(*proto, n + 1);
+        } else if (echoed) {
+            adjacent = Echo(*(Lower(loop.protoEnd) - 1), loop.numPostLoops);
+        } else {
+            if (knots.size() < 2) return 0;
+            adjacent = pre ? knots[1] : knots[knots.size() - 2];
+        }
+        const auto& a = pre ? edge : adjacent;
+        const auto& b = pre ? adjacent : edge;
+        if (a.nextInterpolationMode == InterpolationMode::Curve)
+            return pre ? a.postTangentSlope : b.preTangentSlope;
+        if (a.nextInterpolationMode == InterpolationMode::Linear && b.time > a.time)
+            return (b.preValue - a.value) / (b.time - a.time);
+        return 0;
+    }
+
+public:
+    explicit CurveView(const Spline& curve)
+        : s(curve), knots(s.knots), loop(s.loopParameters),
+          span(loop.protoEnd - loop.protoStart), proto(knots.end()) {
+        if (!(span > 0) || !std::isfinite(span) || loop.numPreLoops < 0 ||
+            loop.numPostLoops < 0 || (!loop.numPreLoops && !loop.numPostLoops)) return;
+        auto it = Lower(loop.protoStart);
+        if (it == knots.end() || it->time != loop.protoStart) return;
+        proto = it;
+        begin = loop.protoStart - loop.numPreLoops * span;
+        end = loop.protoEnd + loop.numPostLoops * span;
+    }
+
+    std::optional<double> Evaluate(double time) const {
+        const bool echoFirst = proto != knots.end() && begin < knots.front().time;
+        const bool echoLast = proto != knots.end() && end > knots.back().time;
+        const double start = echoFirst ? begin : knots.front().time;
+        const double finish = echoLast ? end : knots.back().time;
+        if (time >= start && time < finish) return InRange(time, false);
+
+        const bool pre = time < start;
+        const auto mode = pre ? s.preExtrapolationMode : s.postExtrapolationMode;
+        auto first = echoFirst ? Echo(*proto, -double(loop.numPreLoops)) : knots.front();
+        auto last = echoLast ? Echo(*proto, loop.numPostLoops + 1.0) : knots.back();
+        const auto& edge = pre ? first : last;
+        const double value = pre ? edge.preValue : edge.value;
+        if (mode == ExtrapolationMode::LoopReset || mode == ExtrapolationMode::LoopRepeat ||
+            mode == ExtrapolationMode::LoopOscillate) {
+            const auto& boundary = pre ? s.preLoopBoundary : s.postLoopBoundary;
+            if (boundary) {
+                auto it = Lower(*boundary);
+                if (it == knots.end() || it->time != *boundary) return std::nullopt;
+                (pre ? last : first) = *it;
+            }
+            const double period = last.time - first.time;
+            if (!(period > 0)) return value;
+            const double n = std::floor((time - first.time) / period);
+            const bool mirror = mode == ExtrapolationMode::LoopOscillate &&
+                                std::fmod(std::abs(n), 2.0) == 1;
+            const double t = time - n * period;
+            auto sample = InRange(mirror ? last.time - (t - first.time) : t, mirror);
+            if (sample && mode == ExtrapolationMode::LoopRepeat) {
+                *sample += n * (pre ? last.preValue - first.preValue : last.value - first.value);
+            }
+            return sample;
+        }
+        if (proto != knots.end() && time == end) return InRange(time, false);
+        if (mode == ExtrapolationMode::None) return std::nullopt;
+        if (mode == ExtrapolationMode::Held) return value;
+        const double slope = mode == ExtrapolationMode::Linear
+            ? EdgeSlope(pre, edge, pre ? echoFirst : echoLast)
+            : (pre ? s.preExtrapolationSlope : s.postExtrapolationSlope);
+        return value + slope * (time - edge.time);
+    }
 };
-
-std::optional<InnerFold> TryFoldInnerLoop(const Spline& s, double time) {
-    const auto& lp = s.loopParameters;
-    const double period = lp.protoEnd - lp.protoStart;
-    if (period <= 0.0) return std::nullopt;
-    if (lp.numPreLoops <= 0 && lp.numPostLoops <= 0) return std::nullopt;
-
-    if (lp.numPostLoops > 0 && time > lp.protoEnd) {
-        const double innerEnd = lp.protoEnd + lp.numPostLoops * period;
-        if (time <= innerEnd) {
-            const double tSince = time - lp.protoEnd;
-            int n = static_cast<int>(std::floor(tSince / period));
-            // Guard the exact-on-end boundary: stay in the last copy.
-            if (n >= lp.numPostLoops) n = lp.numPostLoops - 1;
-            const double frac = tSince - n * period;
-            return InnerFold{lp.protoStart + frac,
-                             static_cast<double>(n + 1) * lp.valueOffset};
-        }
-    }
-    if (lp.numPreLoops > 0 && time < lp.protoStart) {
-        const double innerStart = lp.protoStart - lp.numPreLoops * period;
-        if (time >= innerStart) {
-            // tSince is negative in the pre-loop region.
-            const double tSince = time - lp.protoStart;
-            int n = static_cast<int>(std::floor(tSince / period));  // <= -1
-            if (n < -lp.numPreLoops) n = -lp.numPreLoops;
-            const double frac = tSince - n * period;  // in [0, period)
-            return InnerFold{lp.protoStart + frac,
-                             static_cast<double>(n) * lp.valueOffset};
-        }
-    }
-    return std::nullopt;
-}
-
-// ------------------------------------------------------------
-// Outer extrapolation (§12.5.3.4.1)
-// ------------------------------------------------------------
-
-// Fold `time` into the authored period [tFirst, tLast] for LoopRepeat
-// / LoopReset / LoopOscillate. Returns the evaluated in-range value
-// plus the per-period value delta. Mirrors (oscillate) every other
-// copy so ends meet seamlessly without value drift.
-std::optional<double> EvaluateOuterLoop(const Spline& s, double time,
-                                         ExtrapolationMode mode) {
-    const auto& knots = s.knots;
-    const double tFirst = knots.front().time;
-    const double tLast  = knots.back().time;
-    const double period = tLast - tFirst;
-    if (period <= 0.0) return std::nullopt;
-
-    const double tSince = time - tFirst;
-    int n = static_cast<int>(std::floor(tSince / period));
-    double frac = tSince - n * period;  // in [0, period)
-    double effectiveTime = tFirst + frac;
-
-    if (mode == ExtrapolationMode::LoopOscillate) {
-        // Every other copy flips the curve in time. std::abs of n
-        // because pre-loops (n<0) mirror on the same odd parity.
-        const bool mirror = (std::abs(n) % 2) == 1;
-        if (mirror) effectiveTime = tLast - (effectiveTime - tFirst);
-    }
-
-    auto v = EvaluateInRange(s, effectiveTime);
-    if (!v) return std::nullopt;
-
-    if (mode == ExtrapolationMode::LoopRepeat) {
-        // Progressive: each copy adds (lastKnot.value - firstKnot.value)
-        // so joins are value-continuous.
-        *v += static_cast<double>(n) * (knots.back().value - knots.front().value);
-    }
-    return v;
-}
-
-std::optional<double> ExtrapolatePre(const Spline& s, double time) {
-    const SplineKnot& edge = s.knots.front();
-    switch (s.preExtrapolationMode) {
-    case ExtrapolationMode::None:
-        return std::nullopt;
-    case ExtrapolationMode::Held:
-        // Approaching from below a knot means the preValue limit.
-        return edge.preValue;
-    case ExtrapolationMode::Linear:
-        return edge.preValue + edge.preTangentSlope * (time - edge.time);
-    case ExtrapolationMode::Sloped:
-        return edge.preValue + s.preExtrapolationSlope * (time - edge.time);
-    case ExtrapolationMode::LoopRepeat:
-    case ExtrapolationMode::LoopReset:
-    case ExtrapolationMode::LoopOscillate:
-        return EvaluateOuterLoop(s, time, s.preExtrapolationMode);
-    }
-    return std::nullopt;
-}
-
-std::optional<double> ExtrapolatePost(const Spline& s, double time) {
-    const SplineKnot& edge = s.knots.back();
-    switch (s.postExtrapolationMode) {
-    case ExtrapolationMode::None:
-        return std::nullopt;
-    case ExtrapolationMode::Held:
-        return edge.value;
-    case ExtrapolationMode::Linear:
-        return edge.value + edge.postTangentSlope * (time - edge.time);
-    case ExtrapolationMode::Sloped:
-        return edge.value + s.postExtrapolationSlope * (time - edge.time);
-    case ExtrapolationMode::LoopRepeat:
-    case ExtrapolationMode::LoopReset:
-    case ExtrapolationMode::LoopOscillate:
-        return EvaluateOuterLoop(s, time, s.postExtrapolationMode);
-    }
-    return std::nullopt;
-}
 
 } // anonymous namespace
 
 std::optional<Value> EvaluateSpline(const Spline& spline, double time) {
-    if (spline.knots.empty()) return std::nullopt;
-
-    // §12.5.3.4.2 inner loops: if the query lies in one of the
-    // authored pre/post replicas of the proto range, fold into the
-    // proto and accumulate valueOffset. Inner-loop folding happens
-    // before outer extrapolation — per spec ("Inner loops only
-    // support Continue extrapolation method"), outer extrapolation
-    // beyond the inner-loop region uses the ordinary outer modes,
-    // just measured from the authored edges.
-    double effectiveTime = time;
-    double valueDelta = 0.0;
-    if (auto fold = TryFoldInnerLoop(spline, time)) {
-        effectiveTime = fold->effectiveTime;
-        valueDelta    = fold->valueDelta;
-    }
-
-    const auto& knots = spline.knots;
-    const double tFirst = knots.front().time;
-    const double tLast  = knots.back().time;
-
-    if (effectiveTime < tFirst) {
-        auto v = ExtrapolatePre(spline, effectiveTime);
-        if (!v) return std::nullopt;
-        return Value(*v + valueDelta);
-    }
-    if (effectiveTime > tLast) {
-        auto v = ExtrapolatePost(spline, effectiveTime);
-        if (!v) return std::nullopt;
-        return Value(*v + valueDelta);
-    }
-
-    auto v = EvaluateInRange(spline, effectiveTime);
-    if (!v) return std::nullopt;
-    return Value(*v + valueDelta);
+    if (spline.knots.empty() || !std::isfinite(time)) return std::nullopt;
+    auto value = CurveView(spline).Evaluate(time);
+    if (!value) return std::nullopt;
+    return Value(*value);
 }
 
 Dictionary BakeSplineToTimeSamples(const Spline& spline,

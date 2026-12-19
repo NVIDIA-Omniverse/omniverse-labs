@@ -23,11 +23,6 @@ std::string ToLowerAscii(std::string s) {
     return s;
 }
 
-bool IsLocalhostAuthority(const std::optional<std::string>& authority) {
-    if (!authority || authority->empty()) return true;
-    return ToLowerAscii(*authority) == "localhost";
-}
-
 bool IsWindowsUncPath(std::string_view path) {
     return path.size() >= 2 &&
            ((path[0] == '\\' && path[1] == '\\') ||
@@ -38,45 +33,6 @@ bool IsWindowsPathLike(std::string_view path) {
     return detail::HasWindowsDrivePrefix(path) ||
            IsWindowsUncPath(path) ||
            path.find('\\') != std::string_view::npos;
-}
-
-int FromHex(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
-
-std::string PercentDecode(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '%' && i + 2 < text.size()) {
-            int hi = FromHex(text[i + 1]);
-            int lo = FromHex(text[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(text[i]);
-    }
-    return out;
-}
-
-std::optional<std::string> TryLocalFileUriPath(const detail::UriReference& uri) {
-    if (!uri.scheme || ToLowerAscii(*uri.scheme) != "file") return std::nullopt;
-    if (uri.query || uri.fragment) return std::nullopt;
-    if (!IsLocalhostAuthority(uri.authority)) return std::nullopt;
-
-    std::string path = PercentDecode(uri.path);
-    if (path.size() >= 3 && path[0] == '/' &&
-            std::isalpha(static_cast<unsigned char>(path[1])) &&
-            path[2] == ':') {
-        path.erase(path.begin());
-    }
-    return path;
 }
 
 std::optional<std::string> TryLenientLocalFileUriPath(std::string_view text) {
@@ -103,7 +59,7 @@ std::optional<std::string> TryLenientLocalFileUriPath(std::string_view text) {
         return std::nullopt;
     }
 
-    std::string path = PercentDecode(rest);
+    std::string path = detail::DecodeFileUriPath(rest);
     if (!detail::HasWindowsDrivePrefix(path) &&
         !IsWindowsUncPath(path) &&
         path.find('\\') == std::string::npos) {
@@ -183,7 +139,7 @@ ResolvedLocation ResolvedLocation::FromResolvedString(std::string resolved) {
 
     auto parsed = detail::ParseUriReference(resolved);
     if (parsed.success && parsed.uri.scheme) {
-        if (auto filePath = TryLocalFileUriPath(parsed.uri)) {
+        if (auto filePath = detail::TryLocalFileUriPath(parsed.uri)) {
             return LocalFile(std::move(*filePath), std::move(resolved));
         }
         return Uri(std::move(resolved));

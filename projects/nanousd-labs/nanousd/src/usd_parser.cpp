@@ -6,6 +6,7 @@
 #include "nanousd/usda_parser.h"
 #include "nanousd/usdc_parser.h"
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
 #include "uri.h"
 
 #include <algorithm>
@@ -75,7 +76,7 @@ UsdParseResult FromUsdaBuffer(const uint8_t* data, size_t size) {
 }
 
 UsdParseResult FromUsdz(const ResolvedLocation& location) {
-    auto package = ReadUsdzFile(location.DisplayString());
+    auto package = ReadUsdzFile(detail::PackageLayerPath(location.DisplayString()));
     UsdParseResult result;
     if (!package.success) {
         result.error = package.error;

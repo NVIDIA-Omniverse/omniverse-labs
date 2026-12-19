@@ -198,6 +198,13 @@ void TestDefaultResolveAssetIdentifiers() {
            "/tmp/nanousd/model.usda");
     assert(DefaultResolve("", "file://localhost/tmp/nanousd/model.usda") ==
            "/tmp/nanousd/model.usda");
+    for (const char* tail : {"%00rest", "%2Fpart", "%2fpart", "%5Cpart", "%5cpart"}) {
+        auto path = std::string("/part name") + tail;
+        auto uri = std::string("file:///part%20name") + tail;
+        assert(DefaultResolve("", uri) == path);
+        auto location = ResolvedLocation::FromResolvedString(uri);
+        assert(location.IsLocalFile() && location.LocalFilePath() == path);
+    }
     assert(DefaultResolve("", "file://files.example.com/share/model.usda") ==
            "file://files.example.com/share/model.usda");
     assert(DefaultResolve("", "file:///C:/project/assets/model.usda") ==
@@ -1470,14 +1477,14 @@ def "anim"
         pre: held,
         post: sloped(2.5),
         loop: (3.4, 5.7, 0, 4, -22.3),
-        0: 0 & 9 ; pre (-0.5, 1); post curve (1, 2),
+        0: 9 & 0 ; pre (1, -0.5); post curve (2, 1),
         5: 10 ; post linear,
         10: 20,
     }
 
     float weight.spline = {
         hermite,
-        0: 0; post (1, 0),
+        0: 0; post curve (1),
         1: 1,
     }
 }
@@ -1525,7 +1532,7 @@ def "anim"
     assert(k2.preValue == 20.0);
     assert(k2.nextInterpolationMode == InterpolationMode::Held);
 
-    // Second spline — hermite curve type, implicit interp mode.
+    // Second spline has Hermite tangents with just a slope.
     const Spline* s2 = GetSplineAtPath(res.layer, "/anim.weight");
     assert(s2);
     assert(s2->curveType == CurveType::Hermite);
@@ -1549,9 +1556,9 @@ def "anim"
         pre: linear,
         post: sloped(3.25),
         loop: (1, 10, 2, 3, 0.5),
-        0: 0 & -1; pre (0.5, 1); post curve (1, 1.5),
+        0: -1 & 0; pre (0.5); post curve (1),
         5: 10; post held,
-        10: 100 & 99,
+        10: 99 & 100,
     }
 }
 )";
@@ -1680,9 +1687,9 @@ def "anim"
         pre: linear,
         post: sloped(3.25),
         loop: (1, 10, 2, 3, 0.5),
-        0: 0 & -1; pre (0.5, 1); post curve (1, 1.5),
+        0: -1 & 0; pre (0.5); post curve (1),
         5: 10; post held,
-        10: 100 & 99,
+        10: 99 & 100,
     }
 }
 )";
@@ -1783,7 +1790,9 @@ static void CheckUsdcVersion(const std::vector<uint8_t>& bytes,
                              uint8_t major,
                              uint8_t minor,
                              uint8_t patch) {
-    assert(bytes.size() >= 11);
+    assert(bytes.size() >= 88);
+    assert(ReadLe64(bytes, 16) >= 88);
+    for (size_t pos = 24; pos < 88; pos += 8) assert(ReadLe64(bytes, pos) == 0);
     assert(bytes[8] == major);
     assert(bytes[9] == minor);
     assert(bytes[10] == patch);
@@ -1876,9 +1885,9 @@ void TestSplineUsdcSpecByteEncoding() {
     auto bytes = WriteUsdc(layer);
     CheckUsdcVersion(bytes, 0, 12, 0);
 
-    // Header + bootstrap are 32 bytes. This layer's only offset-encoded
+    // Header + bootstrap are 88 bytes. This layer's only offset-encoded
     // field is the spline, so its value data begins there.
-    const size_t splineOffset = 32;
+    const size_t splineOffset = 88;
     const uint64_t byteCount = ReadLe64(bytes, splineOffset);
     assert(byteCount == 87);
     const size_t payload = splineOffset + 8;
@@ -1892,6 +1901,13 @@ void TestSplineUsdcSpecByteEncoding() {
     assert(readAttr);
     const auto* splineValue = readAttr->GetField(FieldNames::spline);
     assert(splineValue && splineValue->Get<Spline>());
+
+    // Bounds are checked before allocation or iteration.
+    bytes[payload + byteCount] = 2;
+    assert(!ParseUsdc(bytes.data(), bytes.size()).success);
+    bytes[payload + byteCount] = 0;
+    std::fill_n(bytes.begin() + splineOffset, 8, 0xff);
+    assert(!ParseUsdc(bytes.data(), bytes.size()).success);
     std::cout << "  Spline USDC spec byte encoding: OK\n";
 }
 
@@ -2000,9 +2016,7 @@ void TestSplineEvalDualValueKnot() {
     std::cout << "  Spline eval dual-value knot (pre vs value): OK\n";
 }
 
-// Pre/post extrapolation modes: None / Held / Linear (using the
-// edge knot's own pre/post-tangent slopes) / Sloped (using the
-// spline's authored extrapolation slope).
+// Extrapolation uses the adjacent segment or an explicit slope.
 void TestSplineEvalExtrapolation() {
     // Baseline single-segment spline.
     auto build = [](ExtrapolationMode preMode, double preSlope,
@@ -2012,8 +2026,7 @@ void TestSplineEvalExtrapolation() {
         s.preExtrapolationSlope = preSlope;
         s.postExtrapolationMode  = postMode;
         s.postExtrapolationSlope = postSlope;
-        // Edge knots have their own pre/post tangent slopes used by
-        // ExtrapolationMode::Linear.
+        // These unused tangents must not tilt a held segment.
         SplineKnot a{ 0.0, /*preSlope=*/2.0, 0.0, 0.0, 0.0,
                      InterpolationMode::Held, 10.0, 10.0};
         SplineKnot b{10.0, 0.0, 0.0, /*postSlope=*/3.0, 0.0,
@@ -2037,15 +2050,25 @@ void TestSplineEvalExtrapolation() {
         assert(vpre  && *vpre->Get<Double>()  == 10.0);
         assert(vpost && *vpost->Get<Double>() == 50.0);
     }
-    // Linear — use the edge knot's own tangent slope.
+    // OpenUSD 26.11 continues the slope of the adjacent segment.
     {
         auto s = build(ExtrapolationMode::Linear, 0, ExtrapolationMode::Linear, 0);
-        // preValue=10 at t=0, preTangentSlope=2 → at t=-5 value = 10 + 2*(-5-0) = 0.
-        auto vpre = EvaluateSpline(s, -5.0);
-        assert(vpre && std::abs(*vpre->Get<Double>() - 0.0) < 1e-9);
-        // value=50 at t=10, postTangentSlope=3 → at t=15 value = 50 + 3*(15-10) = 65.
-        auto vpost = EvaluateSpline(s, 15.0);
-        assert(vpost && std::abs(*vpost->Get<Double>() - 65.0) < 1e-9);
+        auto pre = EvaluateSpline(s, -5.0);
+        auto post = EvaluateSpline(s, 15.0);
+        assert(pre && *pre->Get<Double>() == 10.0);
+        assert(post && *post->Get<Double>() == 50.0);
+        s.knots[0].nextInterpolationMode = InterpolationMode::Linear;
+        pre = EvaluateSpline(s, -5.0);
+        post = EvaluateSpline(s, 15.0);
+        assert(pre && *pre->Get<Double>() == -10.0);
+        assert(post && *post->Get<Double>() == 70.0);
+        s.knots[0].nextInterpolationMode = InterpolationMode::Curve;
+        s.knots[0].postTangentSlope = 2;
+        s.knots[1].preTangentSlope = 3;
+        pre = EvaluateSpline(s, -5.0);
+        post = EvaluateSpline(s, 15.0);
+        assert(pre && *pre->Get<Double>() == 0.0);
+        assert(post && *post->Get<Double>() == 65.0);
     }
     // Sloped — use the spline's authored slope, ignoring edge knot tangents.
     {
@@ -2089,11 +2112,11 @@ void TestSplineBakeToTimeSamples() {
     s.knots.push_back(SplineKnot{20.0, 0, 0, 0, 0, InterpolationMode::Held,  20.0, 20.0});
 
     auto dict = BakeSplineToTimeSamples(s, {0.0, 5.0, 10.0, 15.0, 20.0});
-    // t=0,5 in linear segment; t=10,20 on knots; t=15 in `none` segment (skipped).
-    assert(dict.size() == 4);
+    // The block covers [10, 20), including its first knot.
+    assert(dict.size() == 3);
     assert(dict.count(std::to_string(0.0)));
     assert(dict.count(std::to_string(5.0)));
-    assert(dict.count(std::to_string(10.0)));
+    assert(!dict.count(std::to_string(10.0)));
     assert(dict.count(std::to_string(20.0)));
     assert(!dict.count(std::to_string(15.0)));
     std::cout << "  BakeSplineToTimeSamples skips none-segments: OK\n";
@@ -2237,10 +2260,8 @@ void TestSplineLoopOscillate() {
     std::cout << "  Spline loop-oscillate outer extrap: OK\n";
 }
 
-// Inner loops (§12.5.3.4.2): proto [0, 10] with numPostLoops=2,
-// valueOffset=100. At t=5 (inside proto) → authored 5. At t=15
-// (first post-copy, offset 5 into proto) → 5 + 100 = 105. At t=25
-// (second post-copy) → 5 + 200 = 205.
+// The prototype is half-open. Its next endpoint echoes the first knot
+// with the offset applied, as in OpenUSD's TsSpline::Eval.
 void TestSplineInnerLoopsPost() {
     Spline s;
     s.loopParameters.protoStart  = 0.0;
@@ -2253,9 +2274,9 @@ void TestSplineInnerLoopsPost() {
     auto v5  = EvaluateSpline(s, 5.0);
     auto v15 = EvaluateSpline(s, 15.0);
     auto v25 = EvaluateSpline(s, 25.0);
-    assert(v5  && std::abs(*v5->Get<Double>()  -   5.0) < 1e-9);
-    assert(v15 && std::abs(*v15->Get<Double>() - 105.0) < 1e-9);
-    assert(v25 && std::abs(*v25->Get<Double>() - 205.0) < 1e-9);
+    assert(v5  && std::abs(*v5->Get<Double>()  -  50.0) < 1e-9);
+    assert(v15 && std::abs(*v15->Get<Double>() - 150.0) < 1e-9);
+    assert(v25 && std::abs(*v25->Get<Double>() - 250.0) < 1e-9);
     std::cout << "  Spline inner loops (post) apply valueOffset per copy: OK\n";
 }
 
@@ -2271,12 +2292,12 @@ void TestSplineInnerLoopsPre() {
     s.knots.push_back(SplineKnot{ 0.0, 0, 0, 0, 0, InterpolationMode::Linear,  0.0,  0.0});
     s.knots.push_back(SplineKnot{10.0, 0, 0, 0, 0, InterpolationMode::Linear, 10.0, 10.0});
 
-    // t=-5 (first pre-copy) → effective 5, delta=-100 → -95.
+    // The first pre-copy interpolates from -100 to 0.
     auto v = EvaluateSpline(s, -5.0);
-    assert(v && std::abs(*v->Get<Double>() - (-95.0)) < 1e-9);
-    // t=-15 (second pre-copy) → effective 5, delta=-200 → -195.
+    assert(v && std::abs(*v->Get<Double>() - (-50.0)) < 1e-9);
+    // The second pre-copy interpolates from -200 to -100.
     auto v2 = EvaluateSpline(s, -15.0);
-    assert(v2 && std::abs(*v2->Get<Double>() - (-195.0)) < 1e-9);
+    assert(v2 && std::abs(*v2->Get<Double>() - (-150.0)) < 1e-9);
     std::cout << "  Spline inner loops (pre) apply valueOffset per copy: OK\n";
 }
 
@@ -3978,6 +3999,17 @@ class "_Abstract"
     assert(abstractChild.IsDefined());
     assert(abstractChild.IsAbstract());
 
+    // A class stays addressable and survives flattening, but neither it
+    // nor its children belong to the default scene traversal.
+    auto prims = stage.Traverse();
+    assert(prims.size() == 2);
+    assert(prims[0].GetPath() == active.GetPath());
+    assert(prims[1].GetPath() == children[0].GetPath());
+    auto flat = FlattenStage(stage);
+    const Spec* cls = flat.GetPrimSpec(abstract.GetPath());
+    assert(cls && cls->GetSpecifier() == Specifier::Class);
+    assert(flat.GetPrimSpec(abstractChild.GetPath()));
+
     std::cout << "  Stage population: OK\n";
 }
 
@@ -4063,6 +4095,60 @@ def Scope "Other" {}
 
 void TestStagePopulationConsistency() {
     {
+        auto parsed = ParseUsda(R"(#usda 1.0
+reorder rootPrims = ["Last", "First"]
+def Scope "Head"
+{
+    reorder nameChildren = ["Y"]
+    reorder properties = ["y"]
+    int x = 1
+    int y = 2
+    def Scope "X" {}
+    def Scope "Y" {}
+}
+def Scope "First" {}
+def Scope "Middle" {}
+def Scope "Last" {}
+def Scope "Tail" {}
+)");
+        assert(parsed.success);
+        auto stage = Stage::CreateFromComposedLayer(std::move(parsed.layer));
+        auto roots = stage.GetRootPrims();
+        assert(roots.size() == 5);
+        assert(roots[0].GetName() == "Head");
+        assert(roots[1].GetName() == "Last");
+        assert(roots[2].GetName() == "Tail");
+        assert(roots[3].GetName() == "First");
+        assert(roots[4].GetName() == "Middle");
+        // A lone child name cannot change the relative order. A lone
+        // property name, however, moves that property to the front.
+        auto children = roots[0].GetChildren();
+        assert(children.size() == 2 && children[0].GetName() == "X");
+        auto attrs = roots[0].GetAuthoredAttributeNames();
+        assert(attrs.size() == 2 && attrs[0] == "y");
+    }
+
+    {
+        // The PATHS section sorts EmptyBody first. The authored primChildren
+        // list puts Root first, including on a deferred, file-backed read.
+        auto stage = Stage::Open("tests/usdc/comments_whitespace.usdc");
+        assert(stage.IsValid());
+        auto roots = stage.GetRootPrims();
+        assert(roots.size() == 4);
+        assert(roots[0].GetName() == "Root");
+        assert(roots[1].GetName() == "WhitespaceVariations");
+        assert(roots[2].GetName() == "EmptyBody");
+        assert(roots[3].GetName() == "NestedEmpty");
+        auto bytes = WriteUsdc(FlattenStage(stage));
+        auto parsed = ParseUsdc(bytes.data(), bytes.size());
+        assert(parsed.success);
+        const auto& names = parsed.layer.GetChildNames(Path::AbsoluteRoot());
+        assert(names.size() == roots.size());
+        for (size_t i = 0; i < names.size(); ++i)
+            assert(names[i] == roots[i].GetName());
+    }
+
+    {
         auto stage = Stage::Open(
             "tests/composition/stage_population_inactive_default.usda");
         assert(stage.IsValid());
@@ -4141,7 +4227,7 @@ def Xform "Parent"
 
 def Xform "Parent"
 {
-    reorder nameChildren = ["alpha"]
+    reorder nameChildren = ["alpha", "charlie"]
 }
 )";
         }
@@ -4204,6 +4290,12 @@ void TestStageTraversal() {
 def Xform "A"
 {
     def Mesh "D" {}
+    class "Template" {
+        def Xform "Part" {
+            def Mesh "Face" {}
+        }
+        def Scope "Notes" {}
+    }
     def Xform "B"
     {
         def Mesh "C" {}
@@ -4217,6 +4309,7 @@ def Xform "E" {}
     assert(result.success);
     auto stage = Stage::CreateFromComposedLayer(std::move(result.layer));
 
+    assert(stage.TraverseIncludingClasses().size() == 9);
     auto prims = stage.Traverse();
     assert(prims.size() == 5);  // A, D, B, C, E
 
@@ -4349,7 +4442,8 @@ void TestMetersPerUnit() {
     {
         const char* usda = R"(#usda 1.0
 (
-    metersPerUnit = 1.0
+    metersPerUnit = 1
+    kilogramsPerUnit = 2
     upAxis = "Z"
 )
 
@@ -4363,6 +4457,17 @@ def Xform "Root" {}
         assert(GetMetersPerUnit(stage) == 1.0);
         assert(HasUpAxis(stage));
         assert(GetUpAxis(stage) == "Z");
+
+        auto crate = WriteUsdc(FlattenStage(stage));
+        auto read = ParseUsdc(crate.data(), crate.size());
+        assert(read.success);
+        const auto* axis = read.layer.GetLayerSpec().GetField(GeomTokens::upAxis);
+        assert(axis && axis->Get<Token>() && *axis->Get<Token>() == "Z");
+        assert(GetUpAxis(read.layer) == "Z");
+        const auto* length = read.layer.GetLayerSpec().GetField(GeomTokens::metersPerUnit);
+        const auto* mass = read.layer.GetLayerSpec().GetField(PhysicsTokens::kilogramsPerUnit);
+        assert(length && length->Get<Double>() && *length->Get<Double>() == 1.0);
+        assert(mass && mass->Get<Double>() && *mass->Get<Double>() == 2.0);
     }
 
     // Test 2: metersPerUnit not authored — fallback to 0.01 (centimeters)
@@ -4408,6 +4513,12 @@ def Xform "Root" {}
 
         SetUpAxis(layer, Token("Z"));
         assert(HasUpAxis(layer));
+        assert(GetUpAxis(layer) == "Z");
+        const auto* axis = layer.GetLayerSpec().GetField(GeomTokens::upAxis);
+        assert(axis && axis->Get<Token>());
+
+        // Accept files written with the old string representation.
+        layer.GetLayerSpec().SetField(GeomTokens::upAxis, Value(String("Z")));
         assert(GetUpAxis(layer) == "Z");
     }
 
@@ -7105,6 +7216,9 @@ void TestUsdcVectorValues() {
     assert(result.success);
     const auto& L = result.layer;
 
+    const auto* h2 = GetDefault<GfVec2h>(L, "/VecTypes", "h2");
+    assert(h2 && float((*h2)[0]) == 1 && float((*h2)[1]) == 2);
+
     // Verify all vector property specs exist
     const char* vecProps[] = {
         "h2", "h3", "h4", "f2", "f3", "f4",
@@ -7774,7 +7888,6 @@ void AssertWrittenUsdzLayout(const std::vector<uint8_t>& bytes,
         assert(extraLen == 0);
         assert(commentLen == 0);
         assert(diskStart == 0);
-        assert((localOffset % 64u) == 0);
 
         std::string name(reinterpret_cast<const char*>(bytes.data() + pos + 46),
                          nameLen);
@@ -7787,6 +7900,9 @@ void AssertWrittenUsdzLayout(const std::vector<uint8_t>& bytes,
         assert(ZipReadU32(bytes, localOffset + 22) == uncompressedSize);
         const uint16_t localNameLen = ZipReadU16(bytes, localOffset + 26);
         const uint16_t localExtraLen = ZipReadU16(bytes, localOffset + 28);
+        const size_t dataOffset = size_t(localOffset) + 30u + localNameLen + localExtraLen;
+        assert((dataOffset % 64u) == 0);
+        assert(dataOffset + uncompressedSize <= centralOffset);
         std::string localName(
             reinterpret_cast<const char*>(bytes.data() + localOffset + 30),
             localNameLen);
@@ -7799,6 +7915,63 @@ void AssertWrittenUsdzLayout(const std::vector<uint8_t>& bytes,
         pos += 46u + nameLen + extraLen + commentLen;
     }
     assert(pos == static_cast<size_t>(centralOffset) + centralSize);
+}
+
+void TestNestedPackageAssets() {
+    namespace fs = std::filesystem;
+    const auto file = fs::temp_directory_path() / "nanousd_kit[1].usdz";
+    const auto inner = WriteUsdz({
+        {"scenes/main[1].usda", Bytes("#usda 1.0\n( subLayers = [@./parts/panel.usda@] )\n")},
+        {"scenes/parts/panel.usda", Bytes(R"(#usda 1.0
+def "Panel" {
+    asset fallback = @swatch[2].dat@
+    asset local = @color.dat@
+}
+)")},
+        {"scenes/swatch[2].dat", Bytes("red")},
+        {"scenes/color.dat", Bytes("green")},
+        {"scenes/parts/color.dat", Bytes("blue")},
+    });
+    assert(inner.success);
+    assert(WriteUsdzFile({{"box[3].usdz", inner.data}}, file.string()));
+
+    const auto box = MakePackageIdentifier(file.string(), "box[3].usdz");
+    const auto name = MakePackageIdentifier(box, "scenes/swatch[2].dat");
+    assert(name == file.string() + R"([box\[3\].usdz[scenes/swatch\[2\].dat]])");
+    std::string package, member;
+    assert(SplitPackageIdentifier(name, &package, &member));
+    assert(package == box && member == "scenes/swatch[2].dat");
+    assert(ReadUsdzFile(box).data == inner.data);
+    assert(ReadUsdzFile(name).data == Bytes("red"));
+
+    for (const auto& id : {file.string(), box, MakePackageIdentifier(box, "scenes/main[1].usda")}) {
+        auto stage = Stage::Open(id);
+        assert(stage.IsValid());
+        auto panel = stage.GetPrimAtPath(Path::Parse("/Panel"));
+        assert(panel.IsValid());
+        auto fallback = panel.GetAttribute("fallback").Get();
+        auto local = panel.GetAttribute("local").Get();
+        assert(fallback.found && fallback.value.Get<std::string>());
+        assert(*fallback.value.Get<std::string>() == name);
+        assert(local.found && local.value.Get<std::string>());
+        assert(ReadUsdzFile(*local.value.Get<std::string>()).data == Bytes("blue"));
+    }
+    // Damage a stored member without touching its central directory.
+    auto damaged = ReadBinaryFile(file);
+    auto start = std::search(damaged.begin(), damaged.end(), inner.data.begin(), inner.data.end());
+    assert(start != damaged.end());
+    *start ^= 1;
+    {
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(damaged.data()), damaged.size());
+    }
+    assert(!ReadUsdzFile(box).success);
+    assert(!IsPackageIdentifier("broken.usdz[tex]]"));
+    std::string deep = "box.usdz";
+    for (int i = 0; i < 100; ++i) deep += "[box.usdz]";
+    assert(!IsPackageIdentifier(deep));
+    std::error_code ec;
+    fs::remove(file, ec);
 }
 
 void TestUsdzPackageWrite() {
@@ -7835,6 +8008,17 @@ void TestUsdzPackageWrite() {
         {"scenes/root.usda", Bytes(rootText)},
         {"textures/diffuse.png", Bytes("texture bytes")},
     }, pkgEntries.string(), &error));
+    // Vary the first file's size so the next data offset exercises all
+    // 64 residues, including a gap smaller than a ZIP extra field header.
+    for (size_t n = 0; n < 64; ++n) {
+        auto archive = WriteUsdz({
+            {"root.usda", Bytes(rootText + std::string(n, ' '))},
+            {"data.bin", Bytes("abc")},
+        });
+        assert(archive.success);
+        AssertWrittenUsdzLayout(archive.data, {"root.usda", "data.bin"});
+    }
+
     auto entryBytes = ReadBinaryFile(pkgEntries);
     AssertWrittenUsdzLayout(entryBytes, {"scenes/root.usda", "textures/diffuse.png"});
     auto texture = ReadUsdzFile(pkgEntries.string() + "[textures/diffuse.png]");
@@ -8834,6 +9018,91 @@ void TestListOpGetItemsOverlap() {
 // Write Operations
 // ============================================================
 
+void TestPathListEdits() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Panel" {
+    add rel link = [<A>, <B>, <C>]
+    prepend rel link = <D>
+    reorder rel link = [<C>, <D>]
+    custom double shade
+    add double shade.connect = [<A.out>, <B.out>, <C.out>]
+    prepend double shade.connect = <D.out>
+    reorder double shade.connect = [<C.out>, <D.out>]
+}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto binary = ParseUsdc(bytes.data(), bytes.size());
+    assert(binary.success);
+    auto text = ParseUsda(WriteUsda(binary.layer));
+    assert(text.success);
+    for (const auto* layer : {&parsed.layer, &binary.layer, &text.layer}) {
+        auto composed = Compose(*layer, "");
+        assert(composed.success);
+        auto stage = Stage::CreateFromComposedLayer(std::move(composed.graph));
+        auto panel = stage.GetPrimAtPath(Path::Parse("/Panel"));
+        const auto targets = panel.GetRelationship("link").GetTargets();
+        auto shade = panel.GetAttribute("shade");
+        assert(shade.IsCustom());
+        const auto connections = shade.GetConnections();
+        assert(targets.size() == 4 && connections.size() == 4);
+        size_t i = 0;
+        for (const auto* part : {"C", "D", "A", "B"}) {
+            auto path = panel.GetPath().AppendChild(part);
+            assert(targets[i] == path);
+            assert(connections[i] == path.AppendProperty("out"));
+            ++i;
+        }
+    }
+}
+
+void TestEditThroughReference() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Source" {
+    def "Mount" {
+        def Xform "Wheel" {
+            custom double radius = 8
+            rel drive = </Source>
+        }
+    }
+}
+def "Left" (references = </Source>) {}
+def "Right" (references = </Source>) {}
+)");
+    assert(parsed.success);
+    auto composed = Compose(parsed.layer, "");
+    assert(composed.success);
+    auto stage = Stage::CreateFromComposedLayer(std::move(composed.graph));
+    const Path path = Path::Parse("/Left/Mount/Wheel");
+    auto wheel = stage.GetPrimAtPath(path);
+    auto radius = wheel.GetAttribute("radius");
+    assert(radius.Set(Value(Double(9))));
+    auto check = [&] {
+        for (const auto& root : {"/Source", "/Left", "/Right"}) {
+            auto part = stage.GetPrimAtPath(Path::Parse(std::string(root) + "/Mount/Wheel"));
+            assert(part.GetTypeName() == Token("Xform"));
+            auto attr = part.GetAttribute("radius");
+            assert(attr.GetTypeName() == Token("double") && attr.IsCustom());
+            const auto* value = attr.GetDefault();
+            assert(value && value->Get<Double>());
+            assert(*value->Get<Double>() == (part.GetPath() == path ? 9 : 8));
+        }
+    };
+    check();
+    const Layer& layer = stage.GetComposedLayer();
+    for (const Path& p : {path, path.GetParentPath()}) {
+        const auto* spec = layer.GetPrimSpec(p);
+        assert(spec && spec->GetSpecifier() == Specifier::Over);
+    }
+    assert(wheel.GetRelationship("drive").SetTargets({Path::Parse("/Right")}));
+    assert(stage.Recompose());
+    check();
+    auto part = stage.GetPrimAtPath(path);
+    assert(part.GetRelationship("drive").GetTargets() == std::vector<Path>{Path::Parse("/Right")});
+    assert(part.GetAttribute("radius").ClearDefault());
+    assert(*part.GetAttribute("radius").GetDefault()->Get<Double>() == 8);
+}
+
 void TestWriteScalarDefaults() {
     std::cout << "  Write scalar defaults: ";
     // Parse a simple USDA with an Xform prim
@@ -8908,6 +9177,232 @@ def Xform "Root" {
     assert(vd && (*vd)[0] == 7.0 && (*vd)[1] == 8.0 && (*vd)[2] == 9.0);
 
     std::cout << "OK\n";
+}
+
+void TestFlattenBlockedValues() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Types" {
+    float hidden = None
+    custom double value (
+        doc = "Interrupted animation"
+    )
+    double value.timeSamples = {
+        0: 1,
+        5: None,
+        10: 2,
+    }
+}
+)");
+    assert(parsed.success);
+    auto stage = Stage::CreateFromComposedLayer(std::move(parsed.layer));
+    auto attr = stage.GetPrimAtPath(Path::Parse("/Types")).GetAttribute("value");
+    auto held = attr.Get(UsdTimeCode(2));
+    assert(held.found && held.value.Get<Double>() && *held.value.Get<Double>() == 1);
+    assert(!attr.Get(UsdTimeCode(5)).found);
+    assert(!attr.Get(UsdTimeCode(7)).found);
+
+    auto flat = FlattenStage(stage);
+    auto text = ParseUsda(WriteUsda(flat));
+    auto bytes = WriteUsdc(flat);
+    auto crate = ParseUsdc(bytes.data(), bytes.size());
+    assert(text.success && crate.success);
+    for (const Layer* layer : {&flat, &text.layer, &crate.layer}) {
+        auto* hidden = layer->GetAttributeSpec(Path::Parse("/Types.hidden"));
+        assert(hidden && hidden->HasField(FieldNames::defaultValue));
+        assert(hidden->GetField(FieldNames::defaultValue)->IsBlock());
+        auto* value = layer->GetAttributeSpec(Path::Parse("/Types.value"));
+        assert(value && value->GetCustom() && value->GetDocumentation() == "Interrupted animation");
+        const auto* ts = value->GetField(FieldNames::timeSamples);
+        assert(ts && ts->Get<Dictionary>() && ts->Get<Dictionary>()->at("5").IsBlock());
+    }
+    std::cout << "  Blocked defaults and time samples: OK\n";
+}
+
+void TestTypedCrateValues() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Types"
+{
+    half2 data = (-1.5, 2.5)
+    asset file = @./map.png@
+    timecode frame = 101.5
+    timecode[] frames = []
+    texCoord3h[] uv = [(1, 2, 3)]
+    double tiny = 4.9406564584124654e-324
+}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    const auto& layer = read.layer;
+    auto* h2 = GetDefault<GfVec2h>(layer, "/Types", "data");
+    assert(h2 && float((*h2)[0]) == -1.5f && float((*h2)[1]) == 2.5f);
+    const auto* uv = parsed.layer.GetAttributeSpec(Path::Parse("/Types.uv"));
+    assert(uv && uv->GetField(FieldNames::defaultValue)->GetRole() == Role::TexCoord);
+    auto* coords = GetDefault<std::vector<GfVec3h>>(layer, "/Types", "uv");
+    assert(coords && coords->size() == 1 && float((*coords)[0][2]) == 3);
+    auto* frames = GetDefault<std::vector<TimeCode>>(layer, "/Types", "frames");
+    assert(frames && frames->empty());
+    auto* frame = GetDefault<TimeCode>(layer, "/Types", "frame");
+    assert(frame && *frame == 101.5);
+    auto* tiny = GetDefault<Double>(layer, "/Types", "tiny");
+    assert(tiny && *tiny == std::numeric_limits<double>::denorm_min());
+    auto* file = layer.GetAttributeSpec(Path::Parse("/Types.file"));
+    assert(file);
+    const auto* value = file->GetField(FieldNames::defaultValue);
+    assert(value && value->GetTypeId() == TypeId::Asset);
+    assert(WriteUsda(layer).find("asset file = @./map.png@") != std::string::npos);
+    std::cout << "  Typed crate values: OK\n";
+}
+
+void TestWriteOrderingAndMetadata() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+(
+    "Layer comment"
+    doc = "Layer documentation"
+)
+reorder rootPrims = ["B", "A"]
+def "A" (
+    "Prim comment"
+    doc = "Prim documentation"
+)
+{
+    reorder nameChildren = ["Y", "X"]
+    reorder properties = ["b", "a"]
+    int a = 1
+    int b = 2
+    def "X" {}
+    def "Y" {}
+}
+def "B" {}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    for (const Layer* layer : {&parsed.layer, &read.layer}) {
+        const auto* spec = layer->GetPrimSpec(Path::Parse("/A"));
+        assert(spec && spec->GetComment() == "Prim comment");
+        assert(spec->GetDocumentation() == "Prim documentation");
+        assert(layer->GetLayerSpec().GetComment() == "Layer comment");
+        assert(layer->GetLayerSpec().GetDocumentation() == "Layer documentation");
+        auto text = WriteUsda(*layer);
+        assert(text.find("reorder rootPrims = [\"B\", \"A\"]") != std::string::npos);
+        assert(text.find("reorder nameChildren = [\"Y\", \"X\"]") != std::string::npos);
+        assert(text.find("reorder properties = [\"b\", \"a\"]") != std::string::npos);
+        assert(text.find("comment =") == std::string::npos);
+        assert(ParseUsda(text).success);
+    }
+
+    auto stage = Stage::Open("tests/composition/instancing_variant_root.usda");
+    auto text = WriteUsda(FlattenStage(stage));
+    assert(text.find("InstanceHigh") != std::string::npos);
+    assert(text.find("variantSelection") == std::string::npos);
+    assert(text.find("variantSetNames") == std::string::npos);
+    assert(ParseUsda(text).success);
+    std::cout << "  Resolved variants, comments and namespace order: OK\n";
+}
+
+void TestUsdcLiteralBlockSizes() {
+    auto empty = WriteUsdc(Layer{});
+    assert(ParseUsdc(empty.data(), empty.size()).success);
+
+    // Both the token section and the field table can exceed 64 KiB.
+    std::string label(70000, 'x');
+    auto parsed = ParseUsda("#usda 1.0\ndef \"Root\" {\n    string label = \"" +
+                            label + "\"\n}\n");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    auto* spec = read.layer.GetAttributeSpec(Path::Parse("/Root.label"));
+    assert(spec);
+    auto* value = spec->GetField(FieldNames::defaultValue);
+    assert(value && value->Get<String>() && *value->Get<String>() == label);
+    std::cout << "  USDC literal block sizes: OK\n";
+}
+
+void TestWriteSampledValuesAndDictionaries() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def Xform "Root" (
+    customData = {
+        int count = 2
+        dictionary settings = {
+            string label = "Left"
+            double scale = 1.125
+        }
+    }
+)
+{
+    custom double height
+    double height.timeSamples = {
+        -2: 11.125,
+         2: 22.25,
+         2.0000001: 23,
+         2.0000002: 24,
+        10: 33.5,
+    }
+    float[] sizes.timeSamples = {
+        1: [1, 2],
+        2: [3, 4],
+    }
+    uniform token mode = "left"
+    custom rel peer = </Root>
+}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    const auto* root = read.layer.GetSpec(Path::Parse("/Root"));
+    assert(root);
+    for (const Layer* layer : {&parsed.layer, &read.layer}) {
+        auto* heightSpec = layer->GetAttributeSpec(Path::Parse("/Root.height"));
+        auto* mode = layer->GetAttributeSpec(Path::Parse("/Root.mode"));
+        auto* peer = layer->GetRelationshipSpec(Path::Parse("/Root.peer"));
+        assert(heightSpec && heightSpec->GetCustom());
+        assert(mode && mode->GetVariability() == Variability::Uniform);
+        assert(peer && peer->GetCustom() && peer->GetVariability() == Variability::Uniform);
+        auto text = WriteUsda(*layer);
+        assert(text.find("custom rel peer") != std::string::npos);
+        assert(text.find("uniform token mode") != std::string::npos);
+    }
+    const auto* data = root->GetField(Token("customData"));
+    assert(data && data->Get<Dictionary>());
+    const auto& dict = *data->Get<Dictionary>();
+    assert(dict.count("settings") && dict.count("count"));
+    const auto* inner = dict.at("settings").Get<Dictionary>();
+    assert(inner && inner->at("scale").Get<Double>());
+    assert(*inner->at("scale").Get<Double>() == 1.125);
+    assert(*inner->at("label").Get<String>() == "Left");
+
+    auto stage = Stage::CreateFromComposedLayer(std::move(read.layer));
+    auto prim = stage.GetPrimAtPath(Path::Parse("/Root"));
+    auto height = prim.GetAttribute("height");
+    assert(height.GetTimeSampleTimes() == std::vector<double>({-2, 2, 2.0000001, 2.0000002, 10}));
+    auto h = height.Get(UsdTimeCode(10));
+    assert(h.found && h.value.Get<Double>() && *h.value.Get<Double>() == 33.5);
+    auto sizes = prim.GetAttribute("sizes").Get(UsdTimeCode(2));
+    auto* values = sizes.value.Get<std::vector<Float>>();
+    assert(values && *values == std::vector<Float>({3, 4}));
+    // Array samples have a count of their own, independent of the times.
+    auto truncated = bytes;
+    const float sample[] = {3, 4};
+    auto first = reinterpret_cast<const uint8_t*>(sample);
+    auto dataPos = std::search(truncated.begin(), truncated.end(), first, first + sizeof(sample));
+    assert(dataPos != truncated.end() && dataPos - truncated.begin() >= 8);
+    std::fill(dataPos - 8, dataPos, uint8_t(0xff));
+    assert(!ParseUsdc(truncated.data(), truncated.size()).success);
+
+    // Locate two adjacent time codes in the double vector and corrupt
+    // its count. A reader must reject it before trying to allocate.
+    const double times[] = {2.0000001, 2.0000002};
+    auto begin = reinterpret_cast<const uint8_t*>(times);
+    auto it = std::search(bytes.begin(), bytes.end(), begin, begin + sizeof(times));
+    assert(it != bytes.end() && it - bytes.begin() >= 24);
+    std::fill(it - 24, it - 16, uint8_t(0xff));
+    assert(!ParseUsdc(bytes.data(), bytes.size()).success);
+    std::cout << "  USDC time samples and nested dictionaries: OK\n";
 }
 
 void TestWriteTimeSamples() {
@@ -9681,8 +10176,8 @@ void TestWriteUsdcUpAxisToken() {
     std::cout << "OK\n";
 }
 
-// pxr's USDC reader populates the prim hierarchy from `primChildren` /
-// `propertyChildren` fields (TokenVector, spec §16.3.10.27 + §16.3.8.4.6).
+// USDC stores the prim and property indices under `primChildren` /
+// `properties` fields (TokenVector, spec §16.3.10.27 + §16.3.8.4.6).
 // Without those fields it reports zero prims even though TOKENS / PATHS /
 // SPECS are all valid. nanousd's own reader rebuilds the indices from the
 // PATHS jump-tree, so round-trip works either way — but the writer must
@@ -9736,6 +10231,7 @@ void TestWriteUsdcPrimChildrenSynthesis() {
     auto* props = propsField->Get<std::vector<std::string>>();
     assert(props && props->size() == 1);
     assert((*props)[0] == "radius");
+    assert(WriteUsda(L).find("properties =") == std::string::npos);
 
     // /World/Cube has no properties, so no propertyChildren field should be
     // synthesised (pxr tolerates absence).
@@ -9913,6 +10409,16 @@ void TestInstanceChildren() {
     assert(childNames.count("Child1"));
     assert(childNames.count("Child2"));
 
+    for (auto& child : children) {
+        assert(!child.GetAttribute("value").Set(Value(Int(0))));
+        assert(!child.CreateRelationship("drive").IsValid());
+        assert(!child.ApplyAPI("PhysicsRigidBodyAPI"));
+        assert(!child.SetVariantSelection("part", "red"));
+    }
+    assert(!stage.DefinePrim(Path::Parse("/InstanceA/NewChild")).IsValid());
+    assert(!stage.DefinePrim(instA.GetPrototype().GetPath().AppendChild("NewChild")).IsValid());
+    assert(instA.GetAttribute("radius").Set(Value(Float(4.0f))));
+
     std::cout << "  Instance GetChildren returns prototype children: OK\n";
 }
 
@@ -9955,6 +10461,71 @@ void TestLocalOpinionFiltering() {
     assert(!localAttr.IsValid() || !localAttr.HasDefault());
 
     std::cout << "  Local opinion filtering on prototype: OK\n";
+}
+
+void TestNestedInstanceRoundTrip() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+over "Shape" {
+    def Cube "Body" {
+        double size = 7.5
+    }
+}
+over "Cluster" {
+    def "First" (
+        instanceable = true
+        references = </Shape>
+    ) {}
+    def "Second" (
+        instanceable = true
+        references = </Shape>
+    ) {}
+    def "Payload" (
+        instanceable = true
+        payload = </Shape>
+    ) {}
+}
+def "Left" (
+    instanceable = true
+    references = </Cluster>
+) {}
+def "Right" (
+    instanceable = true
+    references = </Cluster>
+) {}
+)");
+    assert(parsed.success);
+
+    auto check = [](const Layer& layer) {
+        auto composed = Compose(layer, "");
+        assert(composed.success);
+        auto stage = Stage::CreateFromComposedLayer(std::move(composed.graph));
+        assert(stage.Traverse().size() == 2);
+        assert(stage.GetPrototypePaths().size() == 3);
+        auto left = stage.GetPrimAtPath(Path::Parse("/Left"));
+        auto right = stage.GetPrimAtPath(Path::Parse("/Right"));
+        assert(left.IsInstance() && right.IsInstance());
+        auto cluster = left.GetPrototype();
+        assert(cluster.GetPath() == right.GetPrototype().GetPath());
+        auto a = cluster.GetChild(Token("First"));
+        auto b = cluster.GetChild(Token("Second"));
+        auto p = cluster.GetChild(Token("Payload"));
+        assert(a.IsInstance() && b.IsInstance() && p.IsInstance());
+        assert(a.GetPrototype().GetPath() == b.GetPrototype().GetPath());
+        assert(a.GetPrototype().GetPath() != p.GetPrototype().GetPath());
+        assert(a.GetPrototype().GetInstances().size() == 2);
+        for (const auto& instance : {a, b, p}) {
+            auto body = instance.GetPrototype().GetChild(Token("Body"));
+            assert(body.IsValid());
+            const auto* size = body.GetAttribute("size").GetDefault();
+            assert(size && size->Get<Double>() && *size->Get<Double>() == 7.5);
+        }
+        return FlattenStage(stage);
+    };
+    auto bytes = WriteUsdc(check(parsed.layer));
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    check(read.layer);
+    std::cout << "  Nested instances and separate payload prototypes: OK\n";
 }
 
 void TestPrototypeNavigation() {
@@ -10792,9 +11363,8 @@ void TestClipsActiveAssetSwitch() {
     std::cout << "  Clips active-set switch flips to asset 1: OK\n";
 }
 
-// Interpolation inside the clip: clip_a has samples at clip-times 0
-// and 10 with values 1.0 and 2.0. Query at stageTime 5 (still in
-// asset 0; times map 5→5 linearly) yields 1.5.
+// OpenUSD 26.11 uses the incoming clip at t=10. The two samples
+// bracketing frame 5 are (0,1) and (10,20) from different clips.
 void TestClipsLinearInterpolation() {
     auto stage = Stage::Open("tests/clips/stage_clips_simple.usda");
     auto attr = stage.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute(Token("radius"));
@@ -10802,8 +11372,9 @@ void TestClipsLinearInterpolation() {
     auto r = attr.Get(UsdTimeCode(5.0));
     assert(r.found);
     auto* f = r.value.Get<Float>();
-    assert(f && std::abs(*f - 1.5f) < 1e-5f);
-    std::cout << "  Clips linear interpolation inside clip: OK\n";
+    assert(f && std::abs(*f - 10.5f) < 1e-5f);
+    assert(attr.GetTimeSampleTimes() == std::vector<double>({0, 10, 20}));
+    std::cout << "  Clips interpolate across an activation: OK\n";
 }
 
 // Clips don't override locally-authored default on the same prim
@@ -10829,10 +11400,19 @@ void TestClipsPrimPathRemap() {
     assert(stage.IsValid());
     auto attr = stage.GetPrimAtPath(Path::Parse("/Stage")).GetAttribute(Token("radius"));
 
-    auto r = attr.Get(UsdTimeCode(0.0));
-    assert(r.found);
-    auto* f = r.value.Get<Float>();
-    assert(f && *f == 99.0f);  // clip_remap.usda authors /GeoClip.radius = 99.0
+    // The remapped clip supplies a default only. Clip defaults are ignored.
+    assert(attr.GetTimeSampleTimes().empty());
+    assert(!attr.Get(UsdTimeCode(0.0)).found);
+
+    // The same stage path can resolve samples in a different namespace.
+    ClipSetEntry set;
+    set.primPath = Path::Parse("/Geo");
+    set.assetPaths = {"tests/clips/clip_a.usda"};
+    set.active = {{0, 0}};
+    ClipLayerCache cache;
+    const auto sample = EvaluateClipSetAtTime(set, Path::Parse("/Stage.radius"),
+                                             Path::Parse("/Stage"), 5., cache);
+    assert(sample && sample->Get<Float>() && *sample->Get<Float>() == 1.5f);
     std::cout << "  Clips primPath remap stage→clip path (§12.3.4.5): OK\n";
 }
 
@@ -10854,6 +11434,22 @@ void TestPerOpinionStrongDefaultBeatsWeakTimeSamples() {
         assert(f && *f == 7.0f);
     }
     std::cout << "  Per-opinion: strong default beats weak timeSamples: OK\n";
+}
+
+void TestFlattenAbsoluteAssetUri() {
+    const char* path = "tests/compliance/usda/asset_resolve_uri.usda";
+    const std::string uri = "file:///tmp/nanousd/local-texture.png";
+    auto stage = Stage::Open(path);
+    assert(stage.IsValid());
+    auto text = WriteUsda(FlattenStage(stage));
+    assert(text.find("@" + uri + "@") != std::string::npos);
+
+    auto remapped = Stage::Open(path, [&](const std::string& anchor, const std::string& id) {
+        return id == uri ? "custom://assets/texture.png" : DefaultResolve(anchor, id);
+    });
+    assert(remapped.IsValid());
+    text = WriteUsda(FlattenStage(remapped));
+    assert(text.find("@custom://assets/texture.png@") != std::string::npos);
 }
 
 void TestFlattenSamplesStrongDefaultOverWeakTimeSamples() {
@@ -10926,6 +11522,108 @@ def Scope "Geo"
     expect("10", 3.0);
 
     std::cout << "  Flatten bakes spline to sampled timeSamples: OK\n";
+}
+
+// File export keeps editable curves. The explicit bake above remains
+// available to consumers that only understand samples.
+void TestExportKeepsSplineData() {
+    auto parsed = ParseUsda(R"(#usda 1.3
+
+def Scope "Motion"
+{
+    double radius = 7
+    double radius.spline = {
+        bezier,
+        0: 0; post curve (2, 1.5); { int rank = 3 },
+        6: 12 & 12; pre (2, 0); post held; { int rank = 7 },
+    }
+    float speed.spline = {
+        pre: loop repeat(6),
+        post: loop repeat(0),
+        0: 2; post curve (2, 0, autoEase),
+        6: 11; pre (2, 0, autoEase); post held,
+    }
+}
+)");
+    assert(parsed.success);
+    auto stage = Stage::CreateFromComposedLayer(std::move(parsed.layer));
+    const auto flat = FlattenStageForExport(stage);
+    const auto bytes = WriteUsdc(flat);
+    assert(bytes.size() > 9 && bytes[9] == 15);
+    auto binary = ParseUsdc(bytes.data(), bytes.size());
+    assert(binary.success);
+    const auto text = WriteUsda(binary.layer);
+    assert(text.find("#usda 1.3") == 0);
+    auto saved = ParseUsda(text);
+    assert(saved.success);
+
+    const auto* speed = GetSplineAtPath(saved.layer, "/Motion.speed");
+    assert(speed && speed->preLoopBoundary == 6 && speed->postLoopBoundary == 0);
+    assert(speed->knots.size() == 2);
+    assert(speed->knots.front().postAlgorithm == TangentAlgorithm::AutoEase);
+    assert(speed->knots.back().preAlgorithm == TangentAlgorithm::AutoEase);
+    const auto* radius = GetSplineAtPath(saved.layer, "/Motion.radius");
+    assert(radius && radius->knots.size() == 2 && radius->knots.back().IsDual());
+    for (const auto& k : radius->knots) {
+        assert(k.customData);
+        const auto* rank = k.customData->at("rank").Get<Int>();
+        assert(rank && *rank == (k.time == 0 ? 3 : 7));
+    }
+    auto reopened = Stage::CreateFromComposedLayer(std::move(saved.layer));
+    auto attr = reopened.GetPrimAtPath(Path::Parse("/Motion")).GetAttribute(Token("radius"));
+    // OpenUSD 26.11 gives 7.125 at frame 3. Baking just the endpoints gives 6.
+    auto mid = attr.Get(UsdTimeCode(3.0));
+    assert(mid.found && mid.value.Get<Double>());
+    assert(std::abs(*mid.value.Get<Double>() - 7.125) < 1e-12);
+    auto def = attr.Get(UsdTimeCode::Default());
+    assert(def.found && def.value.Get<Double>() && *def.value.Get<Double>() == 7.0);
+    std::cout << "  Spline file export and evaluation: OK\n";
+}
+
+void TestRetimeAnimationValues() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def Scope "Model"
+{
+    custom timecode at = 2.5
+    custom duration[] lengths = [2.5, 4]
+    custom duration elapsed.timeSamples = { 0: 3, 4: 5 }
+    double radius.spline = {
+        0: 0; post curve (2, 1.5),
+        6: 12; pre (2, 0); post held,
+    }
+}
+def Scope "Copy" (
+    references = </Model> (offset = 3; scale = 2)
+)
+{
+}
+)");
+    assert(parsed.success);
+    auto stage = Stage::CreateInMemory();
+    stage.GetMutableLayer() = std::move(parsed.layer);
+    assert(stage.Recompose() && !stage.HasCompositionErrors());
+    auto check = [](const Stage& s) {
+        auto prim = s.GetPrimAtPath(Path::Parse("/Copy"));
+        auto at = prim.GetAttribute("at").Get();
+        assert(at.found && at.value.GetTypeId() == TypeId::TimeCode);
+        assert(*at.value.Get<Double>() == 8);
+        auto lengths = prim.GetAttribute("lengths").Get();
+        assert(lengths.found && lengths.value.GetTypeId() == TypeId::Duration);
+        const auto* values = lengths.value.Get<std::vector<Double>>();
+        assert(values && *values == std::vector<Double>({5, 8}));
+        auto elapsed = prim.GetAttribute("elapsed").Get(UsdTimeCode(7.0));
+        assert(elapsed.found && elapsed.value.GetTypeId() == TypeId::Duration);
+        assert(*elapsed.value.Get<Double>() == 8);
+        auto radius = prim.GetAttribute("radius").Get(UsdTimeCode(9.0));
+        assert(radius.found && std::abs(*radius.value.Get<Double>() - 7.125) < 1e-12);
+    };
+    check(stage);
+    auto bytes = WriteUsdc(FlattenStageForExport(stage));
+    assert(bytes.size() > 9 && bytes[9] == 16);
+    auto saved = ParseUsdc(bytes.data(), bytes.size());
+    assert(saved.success);
+    check(Stage::CreateFromComposedLayer(std::move(saved.layer)));
+    std::cout << "  Retimed timecodes, durations and splines: OK\n";
 }
 
 void TestFlattenSamplesClipValues() {
@@ -11035,24 +11733,18 @@ void TestClipsManifestGatesOutUndeclaredAttr() {
     std::cout << "  Manifest gates out undeclared attribute (§12.3.4.3): OK\n";
 }
 
-// §12.3.4.6 missing-value hold (interpolateMissingClipValues=false).
-// Three-asset sequence; middle clip has no `radius`. Querying inside
-// middle-asset's active range exercises the fallback: hold at the
-// nearest neighbouring clip's value.
-void TestClipsMissingValueHoldsNearest() {
+// Without interpolation a missing interval begins with a block.
+void TestClipsMissingValueBlocks() {
     auto stage = Stage::Open("tests/clips/stage_clips_missing_hold.usda");
     auto attr = stage.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute(Token("radius"));
-
-    // Representative samples seen by the recovery walk:
-    //   knot (0, asset0):  clipTime 0 → 1.0
-    //   knot (10, asset1): no radius (skipped)
-    //   knot (20, asset2): clipTime 20 (held past last sample at 5) → 20.0
-    // stageTime=15 is in asset1's active range (missing). Hold mode:
-    // nearer neighbour is (20, ...) → 20.0.
-    auto r = attr.Get(UsdTimeCode(15.0));
-    assert(r.found);
-    auto* f = r.value.Get<Float>();
-    assert(f && std::abs(*f - 20.0f) < 1e-5f);
+    assert(attr.GetTimeSampleTimes() == std::vector<double>({0, 5, 10, 20}));
+    assert(!attr.Get(UsdTimeCode(10.)).found);
+    assert(!attr.Get(UsdTimeCode(15.)).found);
+    auto next = attr.Get(UsdTimeCode(20.));
+    assert(next.found && *next.value.Get<Float>() == 20);
+    auto saved = Stage::CreateFromComposedLayer(FlattenStageForExport(stage));
+    auto radius = saved.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute("radius");
+    assert(!radius.Get(UsdTimeCode(15.)).found);
 
     // stageTime=3 is inside asset0's range and NOT missing — the
     // primary path takes over and interpolates clip_has_radius's
@@ -11062,7 +11754,7 @@ void TestClipsMissingValueHoldsNearest() {
     assert(r2.found);
     auto* f2 = r2.value.Get<Float>();
     assert(f2 && std::abs(*f2 - 1.6f) < 1e-5f);
-    std::cout << "  Missing-value hold picks nearest neighbour (§12.3.4.6): OK\n";
+    std::cout << "  Missing clip value blocks the interval: OK\n";
 }
 
 // §12.3.4.7 missing-value linear interpolation. Same sequence but
@@ -11072,12 +11764,12 @@ void TestClipsMissingValueLinearInterp() {
     auto stage = Stage::Open("tests/clips/stage_clips_missing_interp.usda");
     auto attr = stage.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute(Token("radius"));
 
-    // before = (0, 1.0), after = (20, 20.0). alpha = 15/20 = 0.75.
-    // interp = 1.0 + (20.0 - 1.0) * 0.75 = 15.25.
+    // The last sample in the previous clip is (5,2). The next is (20,20).
+    assert(attr.GetTimeSampleTimes() == std::vector<double>({0, 5, 20}));
     auto r = attr.Get(UsdTimeCode(15.0));
     assert(r.found);
     auto* f = r.value.Get<Float>();
-    assert(f && std::abs(*f - 15.25f) < 1e-4f);
+    assert(f && std::abs(*f - 14.0f) < 1e-4f);
     std::cout << "  Missing-value linear interp across clips (§12.3.4.7): OK\n";
 }
 
@@ -11328,13 +12020,16 @@ int main() {
     TestClipsDoNotOverrideLocalDefault();
     TestClipsPrimPathRemap();
     TestPerOpinionStrongDefaultBeatsWeakTimeSamples();
+    TestFlattenAbsoluteAssetUri();
     TestFlattenSamplesStrongDefaultOverWeakTimeSamples();
     TestFlattenBakesSplineToTimeSamples();
+    TestExportKeepsSplineData();
+    TestRetimeAnimationValues();
     TestFlattenSamplesClipValues();
     TestStageClipCachePersists();
     TestClipsAutoManifestIncludesAllClipAttrs();
     TestClipsManifestGatesOutUndeclaredAttr();
-    TestClipsMissingValueHoldsNearest();
+    TestClipsMissingValueBlocks();
     TestClipsMissingValueLinearInterp();
     TestClipsJumpDiscontinuityRightContinuous();
     TestClipSetManifestCaching();
@@ -11422,12 +12117,20 @@ int main() {
     std::cout << "\n=== Unified Parser ===\n";
     TestUnifiedParser();
     TestUsdzPackageRead();
+    TestNestedPackageAssets();
     TestUsdzPackageWrite();
 
     std::cout << "\n=== Write Operations ===\n";
+    TestPathListEdits();
+    TestEditThroughReference();
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();
+    TestFlattenBlockedValues();
+    TestTypedCrateValues();
+    TestWriteOrderingAndMetadata();
+    TestUsdcLiteralBlockSizes();
+    TestWriteSampledValuesAndDictionaries();
     TestWriteClearAndBlock();
     TestWriteCreateAttribute();
 
@@ -11470,6 +12173,7 @@ int main() {
     TestInstanceChildren();
     TestPrototypeHidden();
     TestLocalOpinionFiltering();
+    TestNestedInstanceRoundTrip();
     TestPrototypeNavigation();
     TestRepeatedInstanceableRefsUseRepresentativeExpansion();
     TestInactiveRepresentedInstanceIsPruned();
