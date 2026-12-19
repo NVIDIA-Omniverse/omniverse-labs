@@ -19,6 +19,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -856,156 +857,90 @@ static int be_attribarraylen(NanousdPrim prim, const char* name) {
     return -1;
 }
 
+// The flat array API counts components, even when maxlen ends partway
+// through a vector or matrix. Quaternions use native (i, j, k, real) order.
+template <typename T, typename Out>
+static int CopyComponents(const std::vector<T>& values, Out* out, int maxlen) {
+    using Storage = decltype(T::data);
+    constexpr size_t width = std::tuple_size<Storage>::value;
+    const size_t count = std::min<size_t>(maxlen, values.size() * width);
+    if constexpr (std::is_same_v<typename Storage::value_type, Out>) {
+        static_assert(sizeof(T) == sizeof(Out) * width);
+        if (count) std::memcpy(out, values.data(), count * sizeof(Out));
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = ConvertNumeric<Out>(values[i / width].data[i % width]);
+        }
+    }
+    return static_cast<int>(count);
+}
+
+template <typename T, typename Out>
+static int CopyScalars(const std::vector<T>& values, Out* out, int maxlen) {
+    const size_t count = std::min<size_t>(maxlen, values.size());
+    for (size_t i = 0; i < count; ++i) out[i] = ConvertNumeric<Out>(values[i]);
+    return static_cast<int>(count);
+}
+
+template <typename Out>
+static int ReadNumericArray(const Value& value, Out* out, int maxlen) {
+    if (!value.IsArray() || !out || maxlen <= 0) return -1;
+    if (auto* v = value.Get<std::vector<Float>>()) return CopyScalars(*v, out, maxlen);
+    if (auto* v = value.Get<std::vector<Double>>()) return CopyScalars(*v, out, maxlen);
+    if (auto* v = value.Get<std::vector<Half>>()) return CopyScalars(*v, out, maxlen);
+
+    if constexpr (std::is_same_v<Out, float>) {
+        if (auto* v = value.Get<std::vector<GfVec2f>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec3f>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec4f>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfQuatf>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec2h>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec3h>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec4h>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfQuath>>()) return CopyComponents(*v, out, maxlen);
+    } else {
+        if (auto* v = value.Get<std::vector<GfVec2d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec3d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfVec4d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfQuatd>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfMatrix2d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfMatrix3d>>()) return CopyComponents(*v, out, maxlen);
+        if (auto* v = value.Get<std::vector<GfMatrix4d>>()) return CopyComponents(*v, out, maxlen);
+    }
+    // Older layers may store individual Value elements.
+    const auto* values = value.Get<std::vector<Value>>();
+    if (!values) return -1;
+    int n = 0;
+    for (const auto& item : *values) {
+        if (n == maxlen) break;
+        if (auto* f = item.Get<Float>()) out[n++] = ConvertNumeric<Out>(*f);
+        else if (auto* d = item.Get<Double>()) out[n++] = ConvertNumeric<Out>(*d);
+        else if (auto* h = item.Get<Half>()) out[n++] = ConvertNumeric<Out>(*h);
+        else if (auto* i = item.Get<Int>()) out[n++] = ConvertNumeric<Out>(*i);
+        else {
+            auto append = [&](const auto& components) {
+                for (auto c : components) {
+                    if (n == maxlen) break;
+                    out[n++] = ConvertNumeric<Out>(c);
+                }
+            };
+            if constexpr (std::is_same_v<Out, float>) {
+                if (auto* q = item.Get<GfQuatf>()) append(q->data);
+                else if (auto* q = item.Get<GfQuath>()) append(q->data);
+                else if (auto* v = item.Get<GfVec3h>()) append(v->data);
+                else return -1;
+            } else {
+                if (auto* m = item.Get<GfMatrix4d>()) append(m->data);
+                else return -1;
+            }
+        }
+    }
+    return n;
+}
+
 static int be_attribarrayf(NanousdPrim prim, const char* name, float* out, int maxlen) {
     auto val = GetAttrDefault(prim, name);
-    if (!val || !out || maxlen <= 0 || !val->IsArray()) return -1;
-    // Typed float array — direct memcpy
-    if (auto* v = val->Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // Typed half array — convert
-    if (auto* v = val->Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    // Typed double array — convert
-    if (auto* v = val->Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    // Vec2f array (e.g. texCoord2f[]) — flatten to float buffer
-    if (auto* v = val->Get<std::vector<GfVec2f>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // Vec3f array (e.g. point3f[], normal3f[]) — flatten to float buffer
-    if (auto* v = val->Get<std::vector<GfVec3f>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // Vec4f array — flatten to float buffer
-    if (auto* v = val->Get<std::vector<GfVec4f>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    // GfQuatf array — flatten to float buffer (4 floats per quat: i, j, k, r)
-    if (auto* v = val->Get<std::vector<GfQuatf>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            int rem = std::min(4, n - i * 4);
-            std::memcpy(out + i * 4, (*v)[i].data.data(), rem * sizeof(float));
-        }
-        return n;
-    }
-    // GfVec3h (half3) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfVec3h>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 3 < n; ++i) {
-            out[i*3]   = static_cast<float>((*v)[i][0]);
-            out[i*3+1] = static_cast<float>((*v)[i][1]);
-            out[i*3+2] = static_cast<float>((*v)[i][2]);
-        }
-        return n;
-    }
-    // GfVec2h (half2) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfVec2h>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 2 < n; ++i) {
-            out[i*2]   = static_cast<float>((*v)[i][0]);
-            out[i*2+1] = static_cast<float>((*v)[i][1]);
-        }
-        return n;
-    }
-    // GfVec4h (half4) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfVec4h>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i*4]   = static_cast<float>((*v)[i][0]);
-            out[i*4+1] = static_cast<float>((*v)[i][1]);
-            out[i*4+2] = static_cast<float>((*v)[i][2]);
-            out[i*4+3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    // GfQuath (half quaternion) array — convert half to float
-    if (auto* v = val->Get<std::vector<GfQuath>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i*4]   = static_cast<float>((*v)[i][0]);
-            out[i*4+1] = static_cast<float>((*v)[i][1]);
-            out[i*4+2] = static_cast<float>((*v)[i][2]);
-            out[i*4+3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    // Legacy vector<Value> fallback
-    if (auto* v = val->Get<std::vector<Value>>()) {
-        // Check for GfQuatf elements
-        if (!v->empty() && (*v)[0].Get<GfQuatf>()) {
-            int nQ = static_cast<int>(v->size());
-            int total = nQ * 4;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nQ && i * 4 < n; ++i) {
-                if (auto* q = (*v)[i].Get<GfQuatf>()) {
-                    std::memcpy(out + i * 4, q->data.data(), 4 * sizeof(float));
-                }
-            }
-            return n;
-        }
-        // Check for GfQuath elements
-        if (!v->empty() && (*v)[0].Get<GfQuath>()) {
-            int nQ = static_cast<int>(v->size());
-            int total = nQ * 4;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nQ && i * 4 < n; ++i) {
-                if (auto* q = (*v)[i].Get<GfQuath>()) {
-                    out[i*4]   = static_cast<float>((*q)[0]);
-                    out[i*4+1] = static_cast<float>((*q)[1]);
-                    out[i*4+2] = static_cast<float>((*q)[2]);
-                    out[i*4+3] = static_cast<float>((*q)[3]);
-                }
-            }
-            return n;
-        }
-        // Check for GfVec3h elements
-        if (!v->empty() && (*v)[0].Get<GfVec3h>()) {
-            int nH = static_cast<int>(v->size());
-            int total = nH * 3;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nH && i * 3 < n; ++i) {
-                if (auto* h = (*v)[i].Get<GfVec3h>()) {
-                    out[i*3]   = static_cast<float>((*h)[0]);
-                    out[i*3+1] = static_cast<float>((*h)[1]);
-                    out[i*3+2] = static_cast<float>((*h)[2]);
-                }
-            }
-            return n;
-        }
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* f = (*v)[i].Get<Float>()) out[i] = *f;
-            else if (auto* d = (*v)[i].Get<Double>()) out[i] = static_cast<float>(*d);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<float>(*h);
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return val ? ReadNumericArray(*val, out, maxlen) : -1;
 }
 
 static int be_attribarrayi(NanousdPrim prim, const char* name, int* out, int maxlen) {
@@ -1540,61 +1475,7 @@ static int be_attribb(NanousdPrim prim, const char* name, int* ok) {
 
 static int be_attribarrayd(NanousdPrim prim, const char* name, double* out, int maxlen) {
     auto val = GetAttrDefault(prim, name);
-    if (!val || !out || maxlen <= 0 || !val->IsArray()) return -1;
-    // Typed double array — direct memcpy
-    if (auto* v = val->Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    // Typed float array — convert
-    if (auto* v = val->Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<double>((*v)[i]);
-        return n;
-    }
-    // Typed half array — convert
-    if (auto* v = val->Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i)
-            out[i] = static_cast<double>(static_cast<float>((*v)[i]));
-        return n;
-    }
-    // GfMatrix4d array — flatten 4x4 matrices to double buffer (16 doubles each)
-    if (auto* v = val->Get<std::vector<GfMatrix4d>>()) {
-        int total = static_cast<int>(v->size()) * 16;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 16 < n; ++i) {
-            int rem = std::min(16, n - i * 16);
-            std::memcpy(out + i * 16, (*v)[i].data.data(), rem * sizeof(double));
-        }
-        return n;
-    }
-    // Legacy vector<Value> fallback
-    if (auto* v = val->Get<std::vector<Value>>()) {
-        // Check if elements are Matrix4d
-        if (!v->empty() && (*v)[0].Get<GfMatrix4d>()) {
-            int nMats = static_cast<int>(v->size());
-            int total = nMats * 16;
-            int n = std::min(maxlen, total);
-            for (int i = 0; i < nMats && i * 16 < n; ++i) {
-                if (auto* m = (*v)[i].Get<GfMatrix4d>()) {
-                    int rem = std::min(16, n - i * 16);
-                    std::memcpy(out + i * 16, m->data.data(), rem * sizeof(double));
-                }
-            }
-            return n;
-        }
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* d = (*v)[i].Get<Double>()) out[i] = *d;
-            else if (auto* f = (*v)[i].Get<Float>()) out[i] = static_cast<double>(*f);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<double>(static_cast<float>(*h));
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return val ? ReadNumericArray(*val, out, maxlen) : -1;
 }
 
 static int be_attribarrayi64(NanousdPrim prim, const char* name, int64_t* out, int maxlen) {
@@ -1645,104 +1526,7 @@ static int be_samplearrayf(NanousdPrim prim, const char* name, double time,
     if (!attr.IsValid()) return -1;
     auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
-    const auto& val = resolved.value;
-    if (!val.IsArray()) return -1;
-    if (auto* v = val.Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<float>((*v)[i]);
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec2f>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec3f>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec4f>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        std::memcpy(out, v->data(), n * sizeof(float));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfQuatf>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            int rem = std::min(4, n - i * 4);
-            std::memcpy(out + i * 4, (*v)[i].data.data(),
-                        rem * sizeof(float));
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec2h>>()) {
-        int total = static_cast<int>(v->size()) * 2;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 2 < n; ++i) {
-            out[i * 2 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 2 + 1 < n) out[i * 2 + 1] = static_cast<float>((*v)[i][1]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec3h>>()) {
-        int total = static_cast<int>(v->size()) * 3;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 3 < n; ++i) {
-            out[i * 3 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 3 + 1 < n) out[i * 3 + 1] = static_cast<float>((*v)[i][1]);
-            if (i * 3 + 2 < n) out[i * 3 + 2] = static_cast<float>((*v)[i][2]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec4h>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i * 4 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 4 + 1 < n) out[i * 4 + 1] = static_cast<float>((*v)[i][1]);
-            if (i * 4 + 2 < n) out[i * 4 + 2] = static_cast<float>((*v)[i][2]);
-            if (i * 4 + 3 < n) out[i * 4 + 3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfQuath>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            out[i * 4 + 0] = static_cast<float>((*v)[i][0]);
-            if (i * 4 + 1 < n) out[i * 4 + 1] = static_cast<float>((*v)[i][1]);
-            if (i * 4 + 2 < n) out[i * 4 + 2] = static_cast<float>((*v)[i][2]);
-            if (i * 4 + 3 < n) out[i * 4 + 3] = static_cast<float>((*v)[i][3]);
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Value>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* f = (*v)[i].Get<Float>()) out[i] = *f;
-            else if (auto* d = (*v)[i].Get<Double>()) out[i] = static_cast<float>(*d);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<float>(*h);
-            else if (auto* ii = (*v)[i].Get<Int>()) out[i] = static_cast<float>(*ii);
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return ReadNumericArray(resolved.value, out, maxlen);
 }
 
 static int be_samplearrayd(NanousdPrim prim, const char* name, double time,
@@ -1752,80 +1536,7 @@ static int be_samplearrayd(NanousdPrim prim, const char* name, double time,
     if (!attr.IsValid()) return -1;
     auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
-    const auto& val = resolved.value;
-    if (!val.IsArray()) return -1;
-    if (auto* v = val.Get<std::vector<Double>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Float>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) out[i] = static_cast<double>((*v)[i]);
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Half>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i)
-            out[i] = static_cast<double>(static_cast<float>((*v)[i]));
-        return n;
-    }
-    // Typed double vector/quat/matrix arrays (Vec*d, Quatd, Matrix*d). These
-    // are contiguous std::array<double,N> (see types.h), so they flatten by
-    // memcpy. Without these, double-precision time-sampled arrays (matrix4d,
-    // quatd, point3d, vector3d - common xformOp/skel animation) fell through
-    // to -1 and were silently dropped (be_samplearrayf has the float twins).
-    if (auto* v = val.Get<std::vector<GfVec2d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 2);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec3d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 3);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfVec4d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 4);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfQuatd>>()) {
-        int total = static_cast<int>(v->size()) * 4;
-        int n = std::min(maxlen, total);
-        for (int i = 0; i < static_cast<int>(v->size()) && i * 4 < n; ++i) {
-            int rem = std::min(4, n - i * 4);
-            std::memcpy(out + i * 4, (*v)[i].data.data(), rem * sizeof(double));
-        }
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfMatrix2d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 4);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfMatrix3d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 9);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<GfMatrix4d>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()) * 16);
-        std::memcpy(out, v->data(), n * sizeof(double));
-        return n;
-    }
-    if (auto* v = val.Get<std::vector<Value>>()) {
-        int n = std::min(maxlen, static_cast<int>(v->size()));
-        for (int i = 0; i < n; ++i) {
-            if (auto* d = (*v)[i].Get<Double>()) out[i] = *d;
-            else if (auto* f = (*v)[i].Get<Float>()) out[i] = static_cast<double>(*f);
-            else if (auto* h = (*v)[i].Get<Half>()) out[i] = static_cast<double>(static_cast<float>(*h));
-            else if (auto* ii = (*v)[i].Get<Int>()) out[i] = static_cast<double>(*ii);
-            else return -1;
-        }
-        return n;
-    }
-    return -1;
+    return ReadNumericArray(resolved.value, out, maxlen);
 }
 
 static int be_samplearrayi(NanousdPrim prim, const char* name, double time,

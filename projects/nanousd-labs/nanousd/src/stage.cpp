@@ -640,7 +640,7 @@ Half Lerp<Half>(Half a, Half b, double t) {
 }
 
 template <typename T, size_t N>
-Vec<T, N> LerpVec(const Vec<T, N>& a, const Vec<T, N>& b, double t) {
+Vec<T, N> Lerp(const Vec<T, N>& a, const Vec<T, N>& b, double t) {
     Vec<T, N> result;
     for (size_t i = 0; i < N; ++i) {
         result[i] = Lerp(a[i], b[i], t);
@@ -649,7 +649,7 @@ Vec<T, N> LerpVec(const Vec<T, N>& a, const Vec<T, N>& b, double t) {
 }
 
 template <typename T, size_t R, size_t C>
-Matrix<T, R, C> LerpMatrix(const Matrix<T, R, C>& a, const Matrix<T, R, C>& b, double t) {
+Matrix<T, R, C> Lerp(const Matrix<T, R, C>& a, const Matrix<T, R, C>& b, double t) {
     Matrix<T, R, C> result;
     for (size_t i = 0; i < R * C; ++i) {
         result.data[i] = Lerp(a.data[i], b.data[i], t);
@@ -668,7 +668,7 @@ template <> inline double FromDouble<double>(double v) { return v; }
 template <> inline Half FromDouble<Half>(double v) { return Half(static_cast<float>(v)); }
 
 template <typename T>
-Quat<T> SlerpQuat(const Quat<T>& a, const Quat<T>& b, double t) {
+Quat<T> Lerp(const Quat<T>& a, const Quat<T>& b, double t) {
     double dot = 0;
     for (int i = 0; i < 4; ++i) {
         dot += ToDouble(a[i]) * ToDouble(b[i]);
@@ -706,112 +706,58 @@ Quat<T> SlerpQuat(const Quat<T>& a, const Quat<T>& b, double t) {
     return result;
 }
 
-Value PreserveInterpolatedRole(Value result, const Value& lower, const Value& upper) {
-    if (lower.GetRole() != Role::None && lower.GetRole() == upper.GetRole()) {
-        result.SetRole(lower.GetRole());
+// Scalars and arrays follow the same interpolation rules, including
+// spherical interpolation for each quaternion. Preserve the authored
+// type (in particular timecode and duration) and any common role.
+template <typename T>
+Value InterpolateTyped(const Value& lower, const Value& upper, double t) {
+    Value result;
+    if (lower.IsArray()) {
+        const auto* a = lower.Get<std::vector<T>>();
+        const auto* b = upper.Get<std::vector<T>>();
+        if (!a || !b || a->size() != b->size()) return {};
+        std::vector<T> values;
+        values.reserve(a->size());
+        for (size_t i = 0; i < a->size(); ++i) {
+            values.push_back(Lerp((*a)[i], (*b)[i], t));
+        }
+        result = Value(Value::ArrayTag{}, lower.GetTypeId(), std::move(values));
+    } else {
+        const auto* a = lower.Get<T>();
+        const auto* b = upper.Get<T>();
+        if (!a || !b) return {};
+        result = lower;
+        *result.Get<T>() = Lerp(*a, *b, t);
     }
+    result.SetRole(lower.GetRole() == upper.GetRole() ? lower.GetRole() : Role::None);
     return result;
 }
 
-template <typename T>
-Value InterpolateArray(const Value& lower, const Value& upper, double t) {
-    const auto* a = lower.Get<std::vector<T>>();
-    const auto* b = upper.Get<std::vector<T>>();
-    if (!a || !b || a->size() != b->size() || lower.GetTypeId() != upper.GetTypeId()) return {};
-    std::vector<T> values;
-    values.reserve(a->size());
-    for (size_t i = 0; i < a->size(); ++i) values.push_back(Lerp((*a)[i], (*b)[i], t));
-    return Value(Value::ArrayTag{}, lower.GetTypeId(), std::move(values));
-}
-
 Value LinearInterpolate(const Value& lower, const Value& upper, double t) {
-    if (lower.IsArray()) {
-        switch (lower.GetTypeId()) {
-            case TypeId::Half: return InterpolateArray<Half>(lower, upper, t);
-            case TypeId::Float: return InterpolateArray<Float>(lower, upper, t);
-            case TypeId::Double:
-            case TypeId::Duration:
-            case TypeId::TimeCode: return InterpolateArray<Double>(lower, upper, t);
-            default: return {};
-        }
+    if (lower.GetTypeId() != upper.GetTypeId() || lower.IsArray() != upper.IsArray()) return {};
+    switch (lower.GetTypeId()) {
+        case TypeId::Half: return InterpolateTyped<Half>(lower, upper, t);
+        case TypeId::Float: return InterpolateTyped<Float>(lower, upper, t);
+        case TypeId::Duration:
+        case TypeId::TimeCode:
+        case TypeId::Double: return InterpolateTyped<Double>(lower, upper, t);
+        case TypeId::Half2: return InterpolateTyped<GfVec2h>(lower, upper, t);
+        case TypeId::Half3: return InterpolateTyped<GfVec3h>(lower, upper, t);
+        case TypeId::Half4: return InterpolateTyped<GfVec4h>(lower, upper, t);
+        case TypeId::Float2: return InterpolateTyped<GfVec2f>(lower, upper, t);
+        case TypeId::Float3: return InterpolateTyped<GfVec3f>(lower, upper, t);
+        case TypeId::Float4: return InterpolateTyped<GfVec4f>(lower, upper, t);
+        case TypeId::Double2: return InterpolateTyped<GfVec2d>(lower, upper, t);
+        case TypeId::Double3: return InterpolateTyped<GfVec3d>(lower, upper, t);
+        case TypeId::Double4: return InterpolateTyped<GfVec4d>(lower, upper, t);
+        case TypeId::Matrix2d: return InterpolateTyped<GfMatrix2d>(lower, upper, t);
+        case TypeId::Matrix3d: return InterpolateTyped<GfMatrix3d>(lower, upper, t);
+        case TypeId::Matrix4d: return InterpolateTyped<GfMatrix4d>(lower, upper, t);
+        case TypeId::Quath: return InterpolateTyped<GfQuath>(lower, upper, t);
+        case TypeId::Quatf: return InterpolateTyped<GfQuatf>(lower, upper, t);
+        case TypeId::Quatd: return InterpolateTyped<GfQuatd>(lower, upper, t);
+        default: return {};
     }
-    if (auto* a = lower.Get<Half>()) {
-        if (auto* b = upper.Get<Half>())
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<Float>()) {
-        if (auto* b = upper.Get<Float>())
-            return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<Double>()) {
-        if (auto* b = upper.Get<Double>()) {
-            const auto v = Lerp(*a, *b, t);
-            if (lower.GetTypeId() == TypeId::TimeCode) return Value(v, nullptr);
-            if (lower.GetTypeId() == TypeId::Duration) return Value(Value::DurationTag{}, v);
-            return PreserveInterpolatedRole(Value(v), lower, upper);
-        }
-    }
-    if (auto* a = lower.Get<GfVec2h>()) {
-        if (auto* b = upper.Get<GfVec2h>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec3h>()) {
-        if (auto* b = upper.Get<GfVec3h>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec4h>()) {
-        if (auto* b = upper.Get<GfVec4h>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec2f>()) {
-        if (auto* b = upper.Get<GfVec2f>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec3f>()) {
-        if (auto* b = upper.Get<GfVec3f>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec4f>()) {
-        if (auto* b = upper.Get<GfVec4f>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec2d>()) {
-        if (auto* b = upper.Get<GfVec2d>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec3d>()) {
-        if (auto* b = upper.Get<GfVec3d>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfVec4d>()) {
-        if (auto* b = upper.Get<GfVec4d>())
-            return PreserveInterpolatedRole(Value(LerpVec(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfMatrix2d>()) {
-        if (auto* b = upper.Get<GfMatrix2d>())
-            return PreserveInterpolatedRole(Value(LerpMatrix(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfMatrix3d>()) {
-        if (auto* b = upper.Get<GfMatrix3d>())
-            return PreserveInterpolatedRole(Value(LerpMatrix(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfMatrix4d>()) {
-        if (auto* b = upper.Get<GfMatrix4d>())
-            return PreserveInterpolatedRole(Value(LerpMatrix(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfQuath>()) {
-        if (auto* b = upper.Get<GfQuath>())
-            return PreserveInterpolatedRole(Value(SlerpQuat(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfQuatf>()) {
-        if (auto* b = upper.Get<GfQuatf>())
-            return PreserveInterpolatedRole(Value(SlerpQuat(*a, *b, t)), lower, upper);
-    }
-    if (auto* a = lower.Get<GfQuatd>()) {
-        if (auto* b = upper.Get<GfQuatd>())
-            return PreserveInterpolatedRole(Value(SlerpQuat(*a, *b, t)), lower, upper);
-    }
-    return {};
 }
 
 } // end anonymous namespace
@@ -1281,10 +1227,8 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
 
     // Time-varying query — single per-opinion walk (spec §12.3, §12.3.4.5).
     // Strongest opinion first; within each opinion the field priority is
-    // timeSamples > spline > default > clips. Spline evaluation isn't
-    // implemented yet (the slot is reserved). "Clip data is just weaker
-    // than Local" (§12.3.4.5): an opinion's locally authored value beats
-    // any clips authored at the same opinion.
+    // timeSamples > spline > default > clips. A locally authored value
+    // wins over clips at the same opinion.
     if (graph_ && primIndex_) {
         for (const auto& entry : primIndex_->entries) {
             const Layer& layer = graph_->GetLayer(entry.layerIndex);

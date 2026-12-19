@@ -4727,6 +4727,9 @@ static void test_array_time_samples(void) {
     ASSERT(n == 6);
     ASSERT(dvbuf[0] == 1.5 && dvbuf[1] == 2.5 && dvbuf[2] == 3.5);
     ASSERT(dvbuf[3] == 4.5 && dvbuf[4] == 5.5 && dvbuf[5] == 6.5);
+    n = nanousd_samplearrayd(root, "dpts", 50.0, dvbuf, 6);
+    ASSERT(n == 6);
+    ASSERT(dvbuf[0] == 4.25 && dvbuf[5] == 9.25);
     n = nanousd_samplearrayd(root, "dpts", 100.0, dvbuf, 6);
     ASSERT(n == 6);
     ASSERT(dvbuf[0] == 7.0 && dvbuf[5] == 12.0);
@@ -4741,14 +4744,18 @@ static void test_array_time_samples(void) {
     n = nanousd_samplearrayd(root, "dm3", 0.0, dm3buf, 9);
     ASSERT(n == 9);
     ASSERT(dm3buf[0] == 1.0 && dm3buf[4] == 5.0 && dm3buf[8] == 9.0);
-    /* quatd (distinct per-element copy path): 4 components, order-independent sum check */
+    /* Flat quaternion arrays use imaginary components first. */
     double dqbuf[4];
     n = nanousd_samplearrayd(root, "dquats", 0.0, dqbuf, 4);
     ASSERT(n == 4);
-    {
-        double qsum = dqbuf[0] + dqbuf[1] + dqbuf[2] + dqbuf[3];
-        ASSERT(qsum > 0.999 && qsum < 1.001);
-    }
+    ASSERT_FLOAT_EQ(dqbuf[0], 0.2, 1e-8);
+    ASSERT_FLOAT_EQ(dqbuf[1], 0.3, 1e-8);
+    ASSERT_FLOAT_EQ(dqbuf[2], 0.4, 1e-8);
+    ASSERT_FLOAT_EQ(dqbuf[3], 0.1, 1e-8);
+    /* A partial read must leave the next component untouched. */
+    dqbuf[3] = -1.0;
+    ASSERT(nanousd_samplearrayd(root, "dquats", 0.0, dqbuf, 3) == 3);
+    ASSERT(dqbuf[3] == -1.0);
 
     /* Int array time samples */
     ASSERT(nanousd_hassamples(root, "flags") == 1);
