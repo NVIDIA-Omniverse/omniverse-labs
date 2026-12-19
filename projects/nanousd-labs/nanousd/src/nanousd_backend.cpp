@@ -11,6 +11,7 @@
 #include "nanousd/usdc_writer.h"
 #include "nanousd/usda_writer.h"
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
 
 #include <algorithm>
 #include <climits>
@@ -3126,8 +3127,7 @@ static int be_write_usdc(NanousdStage stage, const char* filepath) {
 
 static int be_write_usdz(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStageForExport(*stage->stage);
-    return WriteUsdzFile(flat, filepath) ? 1 : 0;
+    return detail::WriteStagePackage(*stage->stage, filepath) ? 1 : 0;
 }
 
 static int be_write_usda(NanousdStage stage, const char* filepath) {

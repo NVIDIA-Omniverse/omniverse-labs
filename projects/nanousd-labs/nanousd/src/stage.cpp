@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "nanousd/stage.h"
+#include "usdz_internal.h"
 #include "nanousd/clips.h"
 #include "nanousd/schema.h"
 #include "nanousd/spline.h"
@@ -4387,6 +4388,23 @@ static Layer FlattenStageImpl(const Stage& stage, bool keepSplines) {
 
 Layer FlattenStage(const Stage& stage) {
     return FlattenStageImpl(stage, false);
+}
+
+void detail::RemapLayerAssets(Layer& layer, const AssetResolver& rewrite) {
+    auto remap = [&](Spec& spec) {
+        for (const auto& [name, value] : spec.GetFields()) {
+            if (value.GetTypeId() != TypeId::Asset && value.GetTypeId() != TypeId::Dictionary)
+                continue;
+            Value copy = value;
+            if (ResolveAssetValueOrDict(copy, {}, rewrite))
+                spec.SetField(name, std::move(copy));
+        }
+    };
+    remap(layer.GetLayerSpec());
+    for (const auto& path : layer.GetSpecPaths()) {
+        if (auto* spec = layer.GetSpec(path))
+            remap(*spec);
+    }
 }
 
 Layer FlattenStageForExport(const Stage& stage) {

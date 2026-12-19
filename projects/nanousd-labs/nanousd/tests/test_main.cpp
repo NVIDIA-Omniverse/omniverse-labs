@@ -7892,6 +7892,63 @@ void AssertWrittenUsdzLayout(const std::vector<uint8_t>& bytes,
     assert(pos == static_cast<size_t>(centralOffset) + centralSize);
 }
 
+void TestNestedPackageAssets() {
+    namespace fs = std::filesystem;
+    const auto file = fs::temp_directory_path() / "nanousd_kit[1].usdz";
+    const auto inner = WriteUsdz({
+        {"scenes/main[1].usda", Bytes("#usda 1.0\n( subLayers = [@./parts/panel.usda@] )\n")},
+        {"scenes/parts/panel.usda", Bytes(R"(#usda 1.0
+def "Panel" {
+    asset fallback = @swatch[2].dat@
+    asset local = @color.dat@
+}
+)")},
+        {"scenes/swatch[2].dat", Bytes("red")},
+        {"scenes/color.dat", Bytes("green")},
+        {"scenes/parts/color.dat", Bytes("blue")},
+    });
+    assert(inner.success);
+    assert(WriteUsdzFile({{"box[3].usdz", inner.data}}, file.string()));
+
+    const auto box = MakePackageIdentifier(file.string(), "box[3].usdz");
+    const auto name = MakePackageIdentifier(box, "scenes/swatch[2].dat");
+    assert(name == file.string() + R"([box\[3\].usdz[scenes/swatch\[2\].dat]])");
+    std::string package, member;
+    assert(SplitPackageIdentifier(name, &package, &member));
+    assert(package == box && member == "scenes/swatch[2].dat");
+    assert(ReadUsdzFile(box).data == inner.data);
+    assert(ReadUsdzFile(name).data == Bytes("red"));
+
+    for (const auto& id : {file.string(), box, MakePackageIdentifier(box, "scenes/main[1].usda")}) {
+        auto stage = Stage::Open(id);
+        assert(stage.IsValid());
+        auto panel = stage.GetPrimAtPath(Path::Parse("/Panel"));
+        assert(panel.IsValid());
+        auto fallback = panel.GetAttribute("fallback").Get();
+        auto local = panel.GetAttribute("local").Get();
+        assert(fallback.found && fallback.value.Get<std::string>());
+        assert(*fallback.value.Get<std::string>() == name);
+        assert(local.found && local.value.Get<std::string>());
+        assert(ReadUsdzFile(*local.value.Get<std::string>()).data == Bytes("blue"));
+    }
+    // Damage a stored member without touching its central directory.
+    auto damaged = ReadBinaryFile(file);
+    auto start = std::search(damaged.begin(), damaged.end(), inner.data.begin(), inner.data.end());
+    assert(start != damaged.end());
+    *start ^= 1;
+    {
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(damaged.data()), damaged.size());
+    }
+    assert(!ReadUsdzFile(box).success);
+    assert(!IsPackageIdentifier("broken.usdz[tex]]"));
+    std::string deep = "box.usdz";
+    for (int i = 0; i < 100; ++i) deep += "[box.usdz]";
+    assert(!IsPackageIdentifier(deep));
+    std::error_code ec;
+    fs::remove(file, ec);
+}
+
 void TestUsdzPackageWrite() {
     namespace fs = std::filesystem;
     fs::path pkg = fs::temp_directory_path() / "nanousd_usdz_package_write.usdz";
@@ -11987,6 +12044,7 @@ int main() {
     std::cout << "\n=== Unified Parser ===\n";
     TestUnifiedParser();
     TestUsdzPackageRead();
+    TestNestedPackageAssets();
     TestUsdzPackageWrite();
 
     std::cout << "\n=== Write Operations ===\n";

@@ -4,6 +4,7 @@
 #include "nanousd/compose.h"
 #include "nanousd/usd_parser.h"
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
 #include "path_pool.h"   // for GetCachedPathElements (internal, no-copy element access)
 #include "uri.h"
 
@@ -961,15 +962,6 @@ std::string NormalizePath(const std::string& path) {
     return ec ? path : canonical.string();
 }
 
-std::string LayerSourcePathForAsset(const std::string& resolvedPath) {
-    if (!IsPackageIdentifier(resolvedPath) && HasUsdzExtension(resolvedPath)) {
-        std::string rootEntry = GetUsdzRootLayerPath(resolvedPath);
-        if (!rootEntry.empty())
-            return MakePackageIdentifier(resolvedPath, rootEntry);
-    }
-    return resolvedPath;
-}
-
 // ============================================================
 // Composition context
 // ============================================================
@@ -1572,7 +1564,7 @@ SublayerGatherResult GatherSublayer(
     accumulated.scale = parentRetiming.scale * effectiveSublayerRetiming.scale;
 
     auto gathered = GatherLayerStack(parseResult.layer,
-                                     LayerSourcePathForAsset(resolvedPath),
+                                     detail::PackageLayerPath(resolvedPath),
                                      accumulated,
                                      std::move(ctx));
     if (!gathered.success) {
@@ -1688,7 +1680,7 @@ GatherResult GatherLayerStackCached(std::shared_ptr<Layer> rootLayer,
                                      const std::string& anchorPath,
                                      const Retiming& parentRetiming,
                                      const ComposeContext& ctx) {
-    const std::string sourceAnchorPath = LayerSourcePathForAsset(anchorPath);
+    const std::string sourceAnchorPath = detail::PackageLayerPath(anchorPath);
     // Apply parent retiming to a base GatherResult gathered with identity.
     auto retimeCopy = [&](const GatherResult& base) {
         GatherResult out;
@@ -4145,7 +4137,7 @@ ComposeResult ComposeWithRootLayer(std::shared_ptr<Layer> rootLayerPtr,
     ctx.diagnostics = &result.diagnostics;
 
     ComposePhaseTimer timer;
-    const std::string rootAnchorPath = LayerSourcePathForAsset(anchorPath);
+    const std::string rootAnchorPath = detail::PackageLayerPath(anchorPath);
 
     // Phase 1: Gather sublayer stack
     Retiming identity{0.0, 1.0};

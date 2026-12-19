@@ -3081,6 +3081,11 @@ static void test_package_usdz_read(void) {
     ASSERT_STR_EQ(packed_remote,
                   "https://example.com/assets/car.usdz[textures/paint.png]");
 
+    /* The export must still resolve its texture with the original gone. */
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", tmp_path("nanousd_compliance_export.usdz"));
+    remove(copy);
+    ASSERT(nanousd_write_usdz(stage, copy) == 1);
     nanousd_freeprim(world);
     nanousd_close(stage);
 
@@ -3098,6 +3103,20 @@ static void test_package_usdz_read(void) {
     nanousd_freeprim(model_prim);
     nanousd_close(model_stage);
     remove(pkg);
+
+    stage = nanousd_open(copy);
+    ASSERT(stage != NULL && nanousd_isvalid(stage));
+    world = nanousd_primpath(stage, "/World");
+    ASSERT(world != NULL);
+    texture = nanousd_attribasset(world, "inputs:texture", &ok);
+    ASSERT(ok == 1 && texture != NULL);
+    ASSERT(nanousd_read_asset_bytes(texture, &texture_data, &texture_size) == 1);
+    ASSERT(texture_data != NULL && texture_size == sizeof(texture_bytes) - 1);
+    ASSERT(memcmp(texture_data, texture_bytes, texture_size) == 0);
+    nanousd_free_bytes(texture_data);
+    nanousd_freeprim(world);
+    nanousd_close(stage);
+    remove(copy);
     TEST_PASS();
 }
 

@@ -3,6 +3,7 @@
 
 #include "nanousd/asset_resolver.h"
 #include "nanousd/usdz_package.h"
+#include "usdz_internal.h"
 #include "uri.h"
 
 #include <algorithm>
@@ -200,17 +201,10 @@ std::string DefaultResolve(const std::string& anchorLayerPath,
     // itself has already been resolved by the normal URI/filesystem layer.
     std::string anchorPackage;
     std::string anchorEntry;
-    bool anchorIsPackage = SplitPackageIdentifier(anchorLayerPath,
-                                                  &anchorPackage,
-                                                  &anchorEntry);
-    if (!anchorIsPackage && HasUsdzExtension(anchorLayerPath)) {
-        anchorPackage = anchorLayerPath;
-        anchorEntry = GetUsdzRootLayerPath(anchorLayerPath);
-        anchorIsPackage = !anchorEntry.empty();
-    }
-    if (anchorIsPackage) {
-        return MakePackageIdentifier(anchorPackage,
-                                     JoinPackageEntryPath(anchorEntry, assetPath));
+    if (SplitPackageIdentifier(detail::PackageLayerPath(anchorLayerPath),
+                               &anchorPackage, &anchorEntry)) {
+        return detail::ResolvePackageEntry(anchorPackage, anchorEntry,
+                                            assetPath, anchoredRelative);
     }
 
     detail::UriParseResult anchorUri = detail::ParseUriReference(anchorLayerPath);
