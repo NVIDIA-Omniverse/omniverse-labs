@@ -6170,7 +6170,7 @@ static void test_isinstance(void) {
     TEST_PASS();
 }
 
-static void test_shared_geometry_roundtrip(void) {
+static void test_shared_geometry(int roundtrip) {
     NanousdStage stage = nanousd_open("tests/composition/instancing_over.usda");
     ASSERT(stage && nanousd_isvalid(stage));
 
@@ -6187,6 +6187,11 @@ static void test_shared_geometry_roundtrip(void) {
         ASSERT(proto && nanousd_isprototype(proto));
         ASSERT(nanousd_ninstances(proto) == 2);
         ASSERT(nanousd_nchildren(proto) == 1);
+        ASSERT(nanousd_stage_prototype(stage, -1) == NULL);
+        ASSERT(nanousd_stage_prototype(stage, 1) == NULL);
+        NanousdPrim same = nanousd_priminprototype(proto);
+        ASSERT(same && nanousd_isprototype(same));
+        nanousd_freeprim(same);
         nanousd_freeprim(proto);
 
         NanousdPrim marker = nanousd_primpath(stage, "/Flattened_Prototype_1");
@@ -6199,6 +6204,10 @@ static void test_shared_geometry_roundtrip(void) {
             NanousdPrim mount = nanousd_primpath(stage, paths[j]);
             ASSERT(mount && nanousd_isinstance(mount));
             ASSERT(nanousd_attribi(mount, "side", &ok) == j + 1 && ok);
+            ASSERT(nanousd_nchildren(mount) == 1);
+            NanousdPrim child = nanousd_child(mount, 0);
+            ASSERT(child && nanousd_isinstanceproxy(child));
+            nanousd_freeprim(child);
             nanousd_freeprim(mount);
 
             char path[64];
@@ -6206,12 +6215,17 @@ static void test_shared_geometry_roundtrip(void) {
             NanousdPrim bolt = nanousd_primpath(stage, path);
             ASSERT(bolt && nanousd_isinstanceproxy(bolt));
             ASSERT(nanousd_attribd(bolt, "size", &ok) == 5.0 && ok);
+            ASSERT(nanousd_attribarraylen(bolt, "points") == 2);
+            NanousdPrim body = nanousd_priminprototype(bolt);
+            ASSERT(body && nanousd_isinprototype(body));
+            ASSERT(nanousd_attribarraylen(body, "points") == 2);
+            nanousd_freeprim(body);
             snprintf(path, sizeof(path), "%s/Assembly", paths[j]);
             ASSERT(nanousd_nreltargets(bolt, "owner") == 1);
             ASSERT_STR_EQ(nanousd_reltarget(bolt, "owner", 0), path);
             nanousd_freeprim(bolt);
         }
-        if (i == 3) break;
+        if (!roundtrip || i == 3) break;
 
         const char* tmp = tmp_path(files[i]);
         remove(tmp);
@@ -6221,7 +6235,9 @@ static void test_shared_geometry_roundtrip(void) {
         ASSERT(stage && nanousd_isvalid(stage));
     }
     nanousd_close(stage);
-    for (int i = 0; i < 3; ++i) remove(tmp_path(files[i]));
+    if (roundtrip) {
+        for (int i = 0; i < 3; ++i) remove(tmp_path(files[i]));
+    }
     TEST_PASS();
 }
 
@@ -8045,6 +8061,10 @@ static void test_asset_resolve_uri_passthrough(void) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    if (argc == 2 && strcmp(argv[1], "--read-instances") == 0) {
+        test_shared_geometry(0);
+        return g_tests_failed > 0 ? 1 : 0;
+    }
     if (argc > 1) {
         g_usda_dir = argv[1];
     }
@@ -8280,7 +8300,7 @@ int main(int argc, char** argv) {
     printf("\n--- Instancing ---\n");
     test_isinstance();
     test_prototype_nav();
-    test_shared_geometry_roundtrip();
+    test_shared_geometry(1);
     test_semantic_traversal_and_composition_queries();
     test_nested_ref_instancing_shares_prototype();
     test_repeated_instanceable_reference_children();

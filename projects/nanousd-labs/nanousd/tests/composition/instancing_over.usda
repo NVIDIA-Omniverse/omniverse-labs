@@ -11,6 +11,7 @@ over "Parts"
         def Cube "Bolt"
         {
             double size = 5
+            custom point3f[] points = [(1, 2, 3), (4, 5, 6)]
             rel owner = </Parts/Assembly>
         }
     }

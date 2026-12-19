@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -275,7 +276,7 @@ static NanousdPrim be_defaultprim(NanousdStage stage) {
 static int be_nchildren(NanousdPrim prim) {
     if (!prim || !prim->prim.IsValid()) return 0;
     int count = 0;
-    for (auto child : prim->prim.GetChildren()) {
+    for (auto child : prim->prim.GetFilteredChildren(UsdTraverseInstanceProxies())) {
         (void)child;
         ++count;
     }
@@ -285,7 +286,7 @@ static int be_nchildren(NanousdPrim prim) {
 static NanousdPrim be_child(NanousdPrim prim, int index) {
     if (!prim || !prim->prim.IsValid()) return nullptr;
     int i = 0;
-    for (auto child : prim->prim.GetChildren()) {
+    for (auto child : prim->prim.GetFilteredChildren(UsdTraverseInstanceProxies())) {
         if (i == index) {
             auto* c = new NanousdPrim_s;
             c->prim = child;
@@ -522,13 +523,10 @@ static int be_attribarraylen(NanousdPrim prim, const char* name) {
     if (!attr.IsValid()) return -1;
     VtValue val;
     if (!attr.Get(&val, UsdTimeCode::Default())) return -1;
-    if (val.IsHolding<VtArray<float>>())
-        return static_cast<int>(val.UncheckedGet<VtArray<float>>().size());
-    if (val.IsHolding<VtArray<int>>())
-        return static_cast<int>(val.UncheckedGet<VtArray<int>>().size());
-    if (val.IsHolding<VtArray<double>>())
-        return static_cast<int>(val.UncheckedGet<VtArray<double>>().size());
-    return -1;
+    if (!val.IsArrayValued()) return -1;
+    const auto n = val.GetArraySize();
+    if (n > static_cast<size_t>(std::numeric_limits<int>::max())) return -1;
+    return static_cast<int>(n);
 }
 
 static int be_attribarrayf(NanousdPrim prim, const char* name, float* out, int maxlen) {
@@ -2233,6 +2231,43 @@ static int be_set_samplearrayv3d(NanousdPrim prim, const char* name, double time
 // Instancing
 // ============================================================
 
+static int be_stage_nprototypes(NanousdStage stage) {
+    if (!stage || !stage->IsValid()) return 0;
+    return static_cast<int>(stage->stage->GetPrototypes().size());
+}
+
+static NanousdPrim be_stage_prototype(NanousdStage stage, int index) {
+    if (!stage || !stage->IsValid() || index < 0) return nullptr;
+    const auto prototypes = stage->stage->GetPrototypes();
+    if (static_cast<size_t>(index) >= prototypes.size()) return nullptr;
+
+    auto* h = new NanousdPrim_s;
+    h->prim = prototypes[index];
+    h->stage = stage;
+    return h;
+}
+
+static int be_isinstanceproxy(NanousdPrim prim) {
+    return prim && prim->prim.IsInstanceProxy() ? 1 : 0;
+}
+
+static NanousdPrim be_priminprototype(NanousdPrim prim) {
+    if (!prim || !prim->prim.IsValid()) return nullptr;
+    UsdPrim mapped;
+    if (prim->prim.IsInPrototype())
+        mapped = prim->prim;
+    else if (prim->prim.IsInstanceProxy())
+        mapped = prim->prim.GetPrimInPrototype();
+    else if (prim->prim.IsInstance())
+        mapped = prim->prim.GetPrototype();
+    if (!mapped.IsValid()) return nullptr;
+
+    auto* h = new NanousdPrim_s;
+    h->prim = mapped;
+    h->stage = prim->stage;
+    return h;
+}
+
 static int be_isinstance(NanousdPrim prim) {
     return (prim && prim->prim.IsInstance()) ? 1 : 0;
 }
@@ -2739,6 +2774,16 @@ static NanousdBackend_v1 s_backend = {
     /* --- Authored attribute enumeration (appended for ABI compat) --- */
     be_nauthored_attribs,
     be_authored_attribname,
+
+    /* --- Flat traversal, instancing, and composition diagnostics --- */
+    /* traverse_flat */ nullptr,
+    be_stage_nprototypes,
+    be_stage_prototype,
+    be_isinstanceproxy,
+    be_priminprototype,
+    /* instance_key */ nullptr,
+    /* ncomposition_arcs */ nullptr,
+    /* composition_arc */ nullptr,
 };
 
 // ============================================================

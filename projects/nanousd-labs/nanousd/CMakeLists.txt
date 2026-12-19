@@ -254,6 +254,14 @@ if(NANOUSD_BUILD_TESTS)
 
     nanousd_sanitize_configure_tests(nanousd_tests compliance_test)
 
+    if(TARGET openusd_backend)
+        add_test(NAME openusd_read_instances COMMAND compliance_test --read-instances
+                 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+        nanousd_sanitize_configure_tests(openusd_read_instances)
+        set_property(TEST openusd_read_instances APPEND PROPERTY ENVIRONMENT
+            "NANOUSD_BACKEND=$<TARGET_FILE:openusd_backend>")
+    endif()
+
     # Benchmark — pure C11, links only nanousdapi. Not a ctest target
     # because it requires external stage data passed as a CLI argument.
     #   ./benchmark_stage_load <path/to/root.usd>
