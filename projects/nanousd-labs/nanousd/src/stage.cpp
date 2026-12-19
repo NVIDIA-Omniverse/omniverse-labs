@@ -274,18 +274,23 @@ const Value* UsdAttribute::GetFallback() const {
     return nullptr;
 }
 
-bool UsdAttribute::HasTimeSamples() const {
-    if (graph_ && primIndex_) {
-        for (const auto& entry : primIndex_->entries) {
-            const Layer& layer = graph_->GetLayer(entry.layerIndex);
-            Path sourcePath = OpinionSourcePath(entry, path_);
-            if (sourcePath.IsEmpty()) continue;
-            const auto* spec = layer.GetAttributeSpec(sourcePath);
-            if (spec && spec->HasField(FieldNames::timeSamples)) return true;
-        }
-        return false;
+static std::vector<double> ClipTimes(const CompositionGraph& graph, const OpinionEntry& entry,
+                                     const Spec& prim, const Path& source) {
+    if (!prim.HasField(FieldNames::clips)) return {};
+    auto sets = MaterializeClipSetsForLayer(prim, graph.layerPaths[entry.layerIndex],
+                                            entry.layerIndex, graph.resolver);
+    if (!graph.clipLayerCache) graph.clipLayerCache = std::make_shared<ClipLayerCache>();
+    for (const auto& set : sets) {
+        auto times = GetClipTimeSampleTimes(set, source, source.GetPrimPath(), *graph.clipLayerCache);
+        if (times.empty()) continue;
+        for (auto& t : times) t = t * entry.retiming.scale + entry.retiming.offset;
+        return times;
     }
-    return spec_ && spec_->HasField(FieldNames::timeSamples);
+    return {};
+}
+
+bool UsdAttribute::HasTimeSamples() const {
+    return !GetTimeSampleTimes().empty();
 }
 
 const Value* UsdAttribute::GetTimeSamplesField() const {
@@ -308,26 +313,28 @@ std::vector<double> UsdAttribute::GetTimeSampleTimes() const {
     std::vector<double> times;
 
     if (graph_ && primIndex_) {
-        // First layer with timeSamples wins, apply forward retiming
+        // The same strongest source must supply keys and values.
         for (const auto& entry : primIndex_->entries) {
             const Layer& layer = graph_->GetLayer(entry.layerIndex);
-            Path sourcePath = OpinionSourcePath(entry, path_);
-            if (sourcePath.IsEmpty()) continue;
-            const auto* spec = layer.GetAttributeSpec(sourcePath);
-            if (!spec) continue;
-            auto* tsField = spec->GetField(FieldNames::timeSamples);
-            if (!tsField) continue;
-            auto* dict = tsField->Get<Dictionary>();
-            if (!dict) continue;
-            times.reserve(dict->size());
-            for (const auto& [key, _] : *dict) {
-                double t = std::stod(key);
-                // Apply forward retiming: composed_time = t * scale + offset
-                t = t * entry.retiming.scale + entry.retiming.offset;
-                times.push_back(t);
+            Path source = OpinionSourcePath(entry, path_);
+            if (source.IsEmpty()) continue;
+            if (const auto* spec = layer.GetAttributeSpec(source)) {
+                const auto* field = spec->GetField(FieldNames::timeSamples);
+                const auto* samples = field ? field->Get<Dictionary>() : nullptr;
+                if (samples && !samples->empty()) {
+                    times.reserve(samples->size());
+                    for (const auto& kv : *samples)
+                        times.push_back(std::stod(kv.first) * entry.retiming.scale + entry.retiming.offset);
+                    std::sort(times.begin(), times.end());
+                    return times;
+                }
+                if ((field && field->IsBlock()) || spec->HasField(FieldNames::spline) ||
+                    spec->HasField(FieldNames::defaultValue)) return {};
             }
-            std::sort(times.begin(), times.end());
-            return times;
+            if (const auto* prim = layer.GetPrimSpec(source.GetPrimPath())) {
+                auto keys = ClipTimes(*graph_, entry, *prim, source);
+                if (!keys.empty()) return keys;
+            }
         }
         return times;
     }
@@ -706,7 +713,28 @@ Value PreserveInterpolatedRole(Value result, const Value& lower, const Value& up
     return result;
 }
 
+template <typename T>
+Value InterpolateArray(const Value& lower, const Value& upper, double t) {
+    const auto* a = lower.Get<std::vector<T>>();
+    const auto* b = upper.Get<std::vector<T>>();
+    if (!a || !b || a->size() != b->size() || lower.GetTypeId() != upper.GetTypeId()) return {};
+    std::vector<T> values;
+    values.reserve(a->size());
+    for (size_t i = 0; i < a->size(); ++i) values.push_back(Lerp((*a)[i], (*b)[i], t));
+    return Value(Value::ArrayTag{}, lower.GetTypeId(), std::move(values));
+}
+
 Value LinearInterpolate(const Value& lower, const Value& upper, double t) {
+    if (lower.IsArray()) {
+        switch (lower.GetTypeId()) {
+            case TypeId::Half: return InterpolateArray<Half>(lower, upper, t);
+            case TypeId::Float: return InterpolateArray<Float>(lower, upper, t);
+            case TypeId::Double:
+            case TypeId::Duration:
+            case TypeId::TimeCode: return InterpolateArray<Double>(lower, upper, t);
+            default: return {};
+        }
+    }
     if (auto* a = lower.Get<Half>()) {
         if (auto* b = upper.Get<Half>())
             return PreserveInterpolatedRole(Value(Lerp(*a, *b, t)), lower, upper);
@@ -721,16 +749,6 @@ Value LinearInterpolate(const Value& lower, const Value& upper, double t) {
             if (lower.GetTypeId() == TypeId::TimeCode) return Value(v, nullptr);
             if (lower.GetTypeId() == TypeId::Duration) return Value(Value::DurationTag{}, v);
             return PreserveInterpolatedRole(Value(v), lower, upper);
-        }
-    }
-    if (auto* a = lower.Get<std::vector<Double>>()) {
-        auto* b = upper.Get<std::vector<Double>>();
-        if (b && a->size() == b->size() && lower.GetTypeId() == upper.GetTypeId()) {
-            std::vector<Double> values;
-            values.reserve(a->size());
-            for (size_t i = 0; i < a->size(); ++i)
-                values.push_back(Lerp((*a)[i], (*b)[i], t));
-            return Value(Value::ArrayTag{}, lower.GetTypeId(), std::move(values));
         }
     }
     if (auto* a = lower.Get<GfVec2h>()) {
@@ -1360,6 +1378,7 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                                                     stagePrimPath, queryTime,
                                                     *graph_->clipLayerCache);
                     if (v) {
+                        if (v->IsBlock()) return {};
                         if (v->GetTypeId() == TypeId::Asset && graph_->resolver) {
                             ResolveAssetValue(*v, graph_->layerPaths[entry.layerIndex], graph_->resolver);
                         }
@@ -4033,6 +4052,16 @@ static Dictionary FlattenTimeSamples(
         }
 
         if (const auto* primSpec = layer.GetPrimSpec(sourcePath.GetPrimPath())) {
+            if (keepSpline) {
+                auto keys = ClipTimes(graph, entry, *primSpec, sourcePath);
+                if (keys.empty()) continue;
+                for (double t : keys) {
+                    auto sample = attr.Get(UsdTimeCode(t));
+                    result[TimeSampleKey(t)] = sample.found ? std::move(sample.value)
+                                                           : Value(ValueBlock{});
+                }
+                return result;
+            }
             CollectClipSampleTimes(graph, *primSpec, entry, times);
         }
     }

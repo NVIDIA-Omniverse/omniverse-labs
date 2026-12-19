@@ -7,6 +7,8 @@
 #include "nanousd/spec.h"
 #include "nanousd/stage.h"      // ResolveTimeSample
 #include "nanousd/usd_parser.h"
+#include "time_sample_key.h"
+#include <limits>
 
 #include <algorithm>
 #include <cmath>
@@ -360,9 +362,10 @@ namespace {
 
 // Collect every attribute spec path authored in `layer` into `out`.
 void UnionAttributePathsInto(const Layer& layer,
-                              PathSet& out) {
+                              PathSet& out, bool sampledOnly = false) {
     layer.ForEachSpec([&](const Path& path, const Spec& spec) {
-        if (spec.GetType() == SpecType::Attribute) {
+        if (spec.GetType() == SpecType::Attribute &&
+            (!sampledOnly || spec.HasField(FieldNames::timeSamples))) {
             out.insert(path);
         }
     });
@@ -400,11 +403,10 @@ const ClipLayerCache::PathSet& ClipLayerCache::GetOrResolveManifest(
             UnionAttributePathsInto(*layer, paths);
         }
     } else {
-        // §12.3.4.3 auto-manifest: union of attribute specs across
-        // every clip layer in the set.
+        // An auto-manifest includes only time-varying attributes.
         for (const auto& assetPath : entry.assetPaths) {
             if (auto layer = GetOrOpen(assetPath)) {
-                UnionAttributePathsInto(*layer, paths);
+                UnionAttributePathsInto(*layer, paths, true);
             }
         }
     }
@@ -433,26 +435,6 @@ std::vector<Path> GetManifestAttributePaths(const ClipSetEntry& entry,
 // ============================================================
 
 namespace {
-
-// Piecewise-constant lookup: find the index `i` with the largest
-// active[i].first <= stageTime. Below the first knot we hold at knot
-// 0 (preserves the first-asset value across the hold region). When
-// multiple knots share the same stageTime, the rightmost wins —
-// right-continuous, matching the jump-discontinuity convention for
-// `times` (§12.3.4.8).
-size_t ActiveAssetIndex(const std::vector<std::pair<double, int>>& active,
-                         double stageTime) {
-    if (active.empty()) return 0;
-    if (stageTime < active.front().first) {
-        return static_cast<size_t>(active.front().second);
-    }
-    for (size_t i = 0; i + 1 < active.size(); ++i) {
-        if (stageTime >= active[i].first && stageTime < active[i + 1].first) {
-            return static_cast<size_t>(active[i].second);
-        }
-    }
-    return static_cast<size_t>(active.back().second);
-}
 
 // Piecewise-linear stage→clip time mapping through the `times` array.
 // Empty `times` means identity mapping. Right-continuous at
@@ -544,164 +526,170 @@ std::vector<ClipSetEntry> MaterializeClipSetsForLayer(
 
 namespace {
 
-// Read an attribute value from a specific clip layer at a specific
-// clip-time. Returns nullopt when the clip doesn't open, doesn't
-// declare the attribute, or has no timeSamples/default that yield a
-// value. Priority per §12.3.4.6: timeSamples > default.
-std::optional<Value> ReadAttrAtClipTime(ClipLayerCache& cache,
-                                         const std::string& assetPath,
-                                         const Path& clipAttrPath,
-                                         double clipTime) {
-    auto layer = cache.GetOrOpen(assetPath);
-    if (!layer) return std::nullopt;
-    const Spec* spec = layer->GetAttributeSpec(clipAttrPath);
-    if (!spec) return std::nullopt;
+// One stage property in a materialized clip set. An activation starts a
+// new half-open interval. OpenUSD brackets a query in stage time, then
+// reads each neighbour from the clip that supplied that sample.
+class ClipTrack {
+    const ClipSetEntry& set;
+    ClipLayerCache& cache;
+    Path path;
+    const Value* fallback = nullptr;
 
-    if (const auto* ts = spec->GetField(FieldNames::timeSamples)) {
-        if (ts->IsBlock()) return std::nullopt;
-        if (const auto* dict = ts->Get<Dictionary>()) {
-            if (!dict->empty()) {
-                auto r = ResolveTimeSample(*dict, clipTime,
-                                           UsdInterpolationType::Linear);
-                if (r.found) return r.value;
+    const Dictionary* Samples(size_t i) const {
+        const auto index = static_cast<size_t>(set.active[i].second);
+        if (index >= set.assetPaths.size()) return nullptr;
+        const auto layer = cache.GetOrOpen(set.assetPaths[index]);
+        const auto* spec = layer ? layer->GetAttributeSpec(path) : nullptr;
+        const auto* field = spec ? spec->GetField(FieldNames::timeSamples) : nullptr;
+        return field ? field->Get<Dictionary>() : nullptr;
+    }
+
+    double Key(size_t i) const {
+        const double t = set.times[i].first;
+        // UsdTimeCode::SafeStep() separates the two sides of a jump.
+        constexpr double step = 2e7 * std::numeric_limits<double>::epsilon();
+        return i + 1 < set.times.size() && set.times[i + 1].first == t ? t - step : t;
+    }
+
+    std::optional<double> MapSample(size_t i, double sample) const {
+        const auto [x0, y0] = set.times[i];
+        const auto [x1, y1] = set.times[i + 1];
+        if (x0 == x1 || y0 == y1 || sample < std::min(y0, y1) ||
+            sample > std::max(y0, y1)) return std::nullopt;
+        if (sample == y0) return Key(i);
+        if (sample == y1) return Key(i + 1);
+        return x0 + (x1 - x0) * ((sample - y0) / (y1 - y0));
+    }
+
+    // When looking back across a gap, bracket in the source clip
+    // before dropping neighbours outside its active interval.
+    template <class Emit>
+    void Previous(const Dictionary& samples, double time, Emit emit) const {
+        const double local = MapStageToClipTime(set.times, time);
+        std::optional<double> lower, upper;
+        for (const auto& kv : samples) {
+            const double key = std::stod(kv.first);
+            if (key <= local && (!lower || key > *lower)) lower = key;
+            if (key >= local && (!upper || key < *upper)) upper = key;
+        }
+        if (!lower) lower = upper;
+        if (!upper) upper = lower;
+        if (!lower) return;
+        if (set.times.empty()) {
+            emit(*lower);
+            return;
+        }
+        std::optional<double> before, after;
+        for (size_t j = 0; j + 1 < set.times.size(); ++j) {
+            if (set.times[j].first < time) {
+                if (auto key = MapSample(j, *lower)) before = key;
             }
+            if (!after && set.times[j + 1].first >= time) after = MapSample(j, *upper);
+        }
+        if (before) emit(*before);
+        if (after) emit(*after);
+    }
+
+    template <class Emit>
+    void Visit(size_t i, Emit emit, std::optional<double> time = std::nullopt) const {
+        const Dictionary* samples = Samples(i);
+        if ((!samples || samples->empty()) && !fallback && set.interpolateMissingClipValues)
+            return;
+        const double start = set.active[i].first;
+        const double end = i + 1 < set.active.size() ? set.active[i + 1].first
+                                                     : std::numeric_limits<double>::infinity();
+        auto offer = [&](double key) {
+            if ((i == 0 || key >= start) && key < end) emit(key);
+        };
+        offer(start);
+        if (time && *time >= end) {
+            for (size_t j = set.times.size(); j > 0; --j) {
+                if (Key(j - 1) <= *time) {
+                    offer(Key(j - 1));
+                    break;
+                }
+            }
+            if (samples) Previous(*samples, *time, offer);
+            return;
+        }
+        for (size_t j = 0; j < set.times.size(); ++j) offer(Key(j));
+        if (!samples) return;
+        for (const auto& kv : *samples) {
+            const double t = std::stod(kv.first);
+            if (set.times.empty()) offer(t);
+            for (size_t j = 0; j + 1 < set.times.size(); ++j)
+                if (auto key = MapSample(j, t)) offer(*key);
         }
     }
-    if (const auto* def = spec->GetField(FieldNames::defaultValue)) {
-        if (def->IsBlock()) return std::nullopt;
-        return *def;
-    }
-    return std::nullopt;
-}
 
-// Linear interpolation for the scalar/vector types that clips
-// commonly carry. Unknown types fall through to nullopt so the
-// caller can fall back to held. Deliberately narrower than stage.cpp
-// `LinearInterpolate` — we only need the shapes attribute values
-// actually take.
-std::optional<Value> LerpClipValue(const Value& a, const Value& b, double t) {
-    if (auto* fa = a.Get<Float>()) {
-        if (auto* fb = b.Get<Float>())
-            return Value(static_cast<Float>(*fa + (*fb - *fa) * t));
+    Value Read(size_t i, double time) const {
+        const auto* samples = Samples(i);
+        if (!samples || samples->empty()) return fallback ? *fallback : Value(ValueBlock{});
+        auto sample = ResolveTimeSample(*samples, MapStageToClipTime(set.times, time),
+                                        UsdInterpolationType::Linear);
+        return sample.found ? std::move(sample.value) : Value(ValueBlock{});
     }
-    if (auto* da = a.Get<Double>()) {
-        if (auto* db = b.Get<Double>())
-            return Value(*da + (*db - *da) * t);
-    }
-    if (auto* va = a.Get<GfVec3f>()) {
-        if (auto* vb = b.Get<GfVec3f>()) {
-            GfVec3f r{};
-            for (int i = 0; i < 3; ++i)
-                r[i] = static_cast<Float>((*va)[i] + ((*vb)[i] - (*va)[i]) * t);
-            return Value(r);
+
+public:
+    ClipTrack(const ClipSetEntry& e, const Path& attr, const Path& prim, ClipLayerCache& c)
+        : set(e), cache(c), path(RemapAttributePathToClip(attr, prim, e.primPath)) {
+        if (path.IsEmpty() || set.active.empty()) return;
+        if (!cache.GetOrResolveManifest(set).count(path)) {
+            path = Path();
+            return;
+        }
+        if (!set.manifestAssetPath.empty()) {
+            auto layer = cache.GetOrOpen(set.manifestAssetPath);
+            const auto* spec = layer ? layer->GetAttributeSpec(path) : nullptr;
+            if (spec) fallback = spec->GetField(FieldNames::defaultValue);
         }
     }
-    if (auto* va = a.Get<GfVec3d>()) {
-        if (auto* vb = b.Get<GfVec3d>()) {
-            GfVec3d r{};
-            for (int i = 0; i < 3; ++i)
-                r[i] = (*va)[i] + ((*vb)[i] - (*va)[i]) * t;
-            return Value(r);
-        }
-    }
-    return std::nullopt;
-}
 
-// Recover a value for `clipAttrPath` at `stageTime` when the
-// currently-active clip has no value but the manifest declares the
-// attribute (§12.3.4.6, §12.3.4.7). Walks every active knot, queries
-// its clip at that knot's stageTime→clipTime mapping, and uses the
-// nearest-before / nearest-after providing clips to hold or
-// interpolate per `entry.interpolateMissingClipValues`.
-std::optional<Value> RecoverMissingClipValue(
-        const ClipSetEntry& entry,
-        const Path& clipAttrPath,
-        double stageTime,
-        ClipLayerCache& cache) {
-    // Enumerate (stageTimeKnot, value) pairs for each active knot
-    // whose clip actually provides this attribute. Knots are already
-    // sorted ascending by authoring convention.
-    std::vector<std::pair<double, Value>> samples;
-    samples.reserve(entry.active.size());
-    for (const auto& [knotStage, assetIdx] : entry.active) {
-        if (assetIdx < 0 ||
-            static_cast<size_t>(assetIdx) >= entry.assetPaths.size())
-            continue;
-        double knotClipTime = MapStageToClipTime(entry.times, knotStage);
-        auto v = ReadAttrAtClipTime(cache, entry.assetPaths[assetIdx],
-                                     clipAttrPath, knotClipTime);
-        if (v) samples.emplace_back(knotStage, std::move(*v));
-    }
-    if (samples.empty()) return std::nullopt;
-
-    // Find nearest-before and nearest-after stageTime.
-    const std::pair<double, Value>* before = nullptr;
-    const std::pair<double, Value>* after = nullptr;
-    for (const auto& s : samples) {
-        if (s.first <= stageTime) before = &s;       // last match wins
-        else if (!after)          after = &s;         // first match wins
+    std::vector<double> Times() const {
+        if (path.IsEmpty()) return {};
+        std::set<double> result;
+        for (size_t i = 0; i < set.active.size(); ++i)
+            Visit(i, [&](double key) { result.insert(key); });
+        return {result.begin(), result.end()};
     }
 
-    if (!before && !after) return std::nullopt;
-    if (!before) return after->second;
-    if (!after)  return before->second;
-
-    if (entry.interpolateMissingClipValues) {
-        double dt = after->first - before->first;
-        if (dt > 0.0) {
-            double alpha = (stageTime - before->first) / dt;
-            if (auto v = LerpClipValue(before->second, after->second, alpha))
-                return v;
-            // Unknown type → fall through to held below.
-        }
+    std::optional<Value> At(double time) const {
+        if (path.IsEmpty() || set.active.empty()) return std::nullopt;
+        const auto next = std::upper_bound(set.active.begin(), set.active.end(), time,
+            [](double t, const auto& pair) { return t < pair.first; });
+        const size_t current = next == set.active.begin() ? 0 : size_t(next - set.active.begin() - 1);
+        struct Sample { size_t index; double key; };
+        std::optional<Sample> lo, hi;
+        auto search = [&](size_t i) {
+            Visit(i, [&](double key) {
+                if (key <= time && (!lo || key > lo->key)) lo = Sample{i, key};
+                if (key >= time && (!hi || key < hi->key)) hi = Sample{i, key};
+            }, time);
+        };
+        search(current);
+        for (size_t i = current; !lo && i > 0; --i) search(i - 1);
+        for (size_t i = current + 1; !hi && i < set.active.size(); ++i) search(i);
+        if (!lo && !hi) return std::nullopt;
+        if (!lo) return Read(hi->index, hi->key);
+        if (!hi || lo->key == hi->key) return Read(lo->index, lo->key);
+        Dictionary pair;
+        pair.emplace(TimeSampleKey(lo->key), Read(lo->index, lo->key));
+        pair.emplace(TimeSampleKey(hi->key), Read(hi->index, hi->key));
+        auto value = ResolveTimeSample(pair, time, UsdInterpolationType::Linear);
+        return value.found ? std::move(value.value) : Value(ValueBlock{});
     }
-    // Held: nearest neighbour wins.
-    double dBefore = stageTime - before->first;
-    double dAfter  = after->first - stageTime;
-    return (dBefore <= dAfter) ? before->second : after->second;
-}
+};
 
 } // anonymous namespace
 
-std::optional<Value> EvaluateClipSetAtTime(
-        const ClipSetEntry& entry,
-        const Path& attrPathOnStage,
-        const Path& stagePrimPath,
-        double stageTime,
-        ClipLayerCache& cache) {
-    Path clipAttrPath = RemapAttributePathToClip(attrPathOnStage, stagePrimPath,
-                                                  entry.primPath);
-    if (clipAttrPath.IsEmpty()) return std::nullopt;
+std::vector<double> GetClipTimeSampleTimes(const ClipSetEntry& entry, const Path& attr,
+                                           const Path& prim, ClipLayerCache& cache) {
+    return ClipTrack(entry, attr, prim, cache).Times();
+}
 
-    // §12.3.4.3 manifest gating. When the resolved manifest is
-    // non-empty and doesn't declare this attribute, skip this clip
-    // set — per spec the manifest is authoritative about what the
-    // clip set provides. An empty resolved manifest is treated as
-    // "unknown": we fall through to best-effort resolution rather
-    // than silently hiding all clip values.
-    const auto& manifestPaths = cache.GetOrResolveManifest(entry);
-    if (!manifestPaths.empty() && !manifestPaths.count(clipAttrPath)) {
-        return std::nullopt;
-    }
-
-    if (entry.assetPaths.empty()) return std::nullopt;
-
-    // Primary path: active clip at stageTime.
-    size_t idx = ActiveAssetIndex(entry.active, stageTime);
-    if (idx < entry.assetPaths.size()) {
-        double clipTime = MapStageToClipTime(entry.times, stageTime);
-        if (auto v = ReadAttrAtClipTime(cache, entry.assetPaths[idx],
-                                         clipAttrPath, clipTime)) {
-            return v;
-        }
-    }
-
-    // Missing from the active clip but declared in the manifest — try
-    // neighbouring clips per §12.3.4.6 / §12.3.4.7. If there is no
-    // manifest (auto-manifest failed + no authored manifest), we also
-    // attempt recovery since reaching this point means the clip set
-    // could still provide the attribute from a neighbour.
-    return RecoverMissingClipValue(entry, clipAttrPath, stageTime, cache);
+std::optional<Value> EvaluateClipSetAtTime(const ClipSetEntry& entry, const Path& attr,
+                                           const Path& prim, double time, ClipLayerCache& cache) {
+    return ClipTrack(entry, attr, prim, cache).At(time);
 }
 
 } // namespace nanousd

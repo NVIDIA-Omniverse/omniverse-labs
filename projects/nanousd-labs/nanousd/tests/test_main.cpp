@@ -11186,9 +11186,8 @@ void TestClipsActiveAssetSwitch() {
     std::cout << "  Clips active-set switch flips to asset 1: OK\n";
 }
 
-// Interpolation inside the clip: clip_a has samples at clip-times 0
-// and 10 with values 1.0 and 2.0. Query at stageTime 5 (still in
-// asset 0; times map 5→5 linearly) yields 1.5.
+// OpenUSD 26.11 uses the incoming clip at t=10. The two samples
+// bracketing frame 5 are (0,1) and (10,20) from different clips.
 void TestClipsLinearInterpolation() {
     auto stage = Stage::Open("tests/clips/stage_clips_simple.usda");
     auto attr = stage.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute(Token("radius"));
@@ -11196,8 +11195,9 @@ void TestClipsLinearInterpolation() {
     auto r = attr.Get(UsdTimeCode(5.0));
     assert(r.found);
     auto* f = r.value.Get<Float>();
-    assert(f && std::abs(*f - 1.5f) < 1e-5f);
-    std::cout << "  Clips linear interpolation inside clip: OK\n";
+    assert(f && std::abs(*f - 10.5f) < 1e-5f);
+    assert(attr.GetTimeSampleTimes() == std::vector<double>({0, 10, 20}));
+    std::cout << "  Clips interpolate across an activation: OK\n";
 }
 
 // Clips don't override locally-authored default on the same prim
@@ -11223,10 +11223,19 @@ void TestClipsPrimPathRemap() {
     assert(stage.IsValid());
     auto attr = stage.GetPrimAtPath(Path::Parse("/Stage")).GetAttribute(Token("radius"));
 
-    auto r = attr.Get(UsdTimeCode(0.0));
-    assert(r.found);
-    auto* f = r.value.Get<Float>();
-    assert(f && *f == 99.0f);  // clip_remap.usda authors /GeoClip.radius = 99.0
+    // The remapped clip supplies a default only. Clip defaults are ignored.
+    assert(attr.GetTimeSampleTimes().empty());
+    assert(!attr.Get(UsdTimeCode(0.0)).found);
+
+    // The same stage path can resolve samples in a different namespace.
+    ClipSetEntry set;
+    set.primPath = Path::Parse("/Geo");
+    set.assetPaths = {"tests/clips/clip_a.usda"};
+    set.active = {{0, 0}};
+    ClipLayerCache cache;
+    const auto sample = EvaluateClipSetAtTime(set, Path::Parse("/Stage.radius"),
+                                             Path::Parse("/Stage"), 5., cache);
+    assert(sample && sample->Get<Float>() && *sample->Get<Float>() == 1.5f);
     std::cout << "  Clips primPath remap stage→clip path (§12.3.4.5): OK\n";
 }
 
@@ -11547,24 +11556,18 @@ void TestClipsManifestGatesOutUndeclaredAttr() {
     std::cout << "  Manifest gates out undeclared attribute (§12.3.4.3): OK\n";
 }
 
-// §12.3.4.6 missing-value hold (interpolateMissingClipValues=false).
-// Three-asset sequence; middle clip has no `radius`. Querying inside
-// middle-asset's active range exercises the fallback: hold at the
-// nearest neighbouring clip's value.
-void TestClipsMissingValueHoldsNearest() {
+// Without interpolation a missing interval begins with a block.
+void TestClipsMissingValueBlocks() {
     auto stage = Stage::Open("tests/clips/stage_clips_missing_hold.usda");
     auto attr = stage.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute(Token("radius"));
-
-    // Representative samples seen by the recovery walk:
-    //   knot (0, asset0):  clipTime 0 → 1.0
-    //   knot (10, asset1): no radius (skipped)
-    //   knot (20, asset2): clipTime 20 (held past last sample at 5) → 20.0
-    // stageTime=15 is in asset1's active range (missing). Hold mode:
-    // nearer neighbour is (20, ...) → 20.0.
-    auto r = attr.Get(UsdTimeCode(15.0));
-    assert(r.found);
-    auto* f = r.value.Get<Float>();
-    assert(f && std::abs(*f - 20.0f) < 1e-5f);
+    assert(attr.GetTimeSampleTimes() == std::vector<double>({0, 5, 10, 20}));
+    assert(!attr.Get(UsdTimeCode(10.)).found);
+    assert(!attr.Get(UsdTimeCode(15.)).found);
+    auto next = attr.Get(UsdTimeCode(20.));
+    assert(next.found && *next.value.Get<Float>() == 20);
+    auto saved = Stage::CreateFromComposedLayer(FlattenStageForExport(stage));
+    auto radius = saved.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute("radius");
+    assert(!radius.Get(UsdTimeCode(15.)).found);
 
     // stageTime=3 is inside asset0's range and NOT missing — the
     // primary path takes over and interpolates clip_has_radius's
@@ -11574,7 +11577,7 @@ void TestClipsMissingValueHoldsNearest() {
     assert(r2.found);
     auto* f2 = r2.value.Get<Float>();
     assert(f2 && std::abs(*f2 - 1.6f) < 1e-5f);
-    std::cout << "  Missing-value hold picks nearest neighbour (§12.3.4.6): OK\n";
+    std::cout << "  Missing clip value blocks the interval: OK\n";
 }
 
 // §12.3.4.7 missing-value linear interpolation. Same sequence but
@@ -11584,12 +11587,12 @@ void TestClipsMissingValueLinearInterp() {
     auto stage = Stage::Open("tests/clips/stage_clips_missing_interp.usda");
     auto attr = stage.GetPrimAtPath(Path::Parse("/Geo")).GetAttribute(Token("radius"));
 
-    // before = (0, 1.0), after = (20, 20.0). alpha = 15/20 = 0.75.
-    // interp = 1.0 + (20.0 - 1.0) * 0.75 = 15.25.
+    // The last sample in the previous clip is (5,2). The next is (20,20).
+    assert(attr.GetTimeSampleTimes() == std::vector<double>({0, 5, 20}));
     auto r = attr.Get(UsdTimeCode(15.0));
     assert(r.found);
     auto* f = r.value.Get<Float>();
-    assert(f && std::abs(*f - 15.25f) < 1e-4f);
+    assert(f && std::abs(*f - 14.0f) < 1e-4f);
     std::cout << "  Missing-value linear interp across clips (§12.3.4.7): OK\n";
 }
 
@@ -11849,7 +11852,7 @@ int main() {
     TestStageClipCachePersists();
     TestClipsAutoManifestIncludesAllClipAttrs();
     TestClipsManifestGatesOutUndeclaredAttr();
-    TestClipsMissingValueHoldsNearest();
+    TestClipsMissingValueBlocks();
     TestClipsMissingValueLinearInterp();
     TestClipsJumpDiscontinuityRightContinuous();
     TestClipSetManifestCaching();

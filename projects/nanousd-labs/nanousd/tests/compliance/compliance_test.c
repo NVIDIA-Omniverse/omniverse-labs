@@ -3645,6 +3645,20 @@ static void test_fixture_sampled_layer_compare(void) {
         "fixture_compare/sampled_root.usda",
         NULL, 0,
         "fixture_compare/sampled_expected.json"));
+
+    /* The live C API must resolve the same opinions as the flatten pass. */
+    NanousdStage stage = nanousd_open(usda_path("fixture_compare/sampled_root.usda"));
+    ASSERT(stage && nanousd_isvalid(stage));
+    NanousdPrim world = nanousd_primpath(stage, "/World");
+    ASSERT(world);
+    ASSERT(nanousd_nsamplekeys(world, "strongDefault") == 0);
+    ASSERT(nanousd_nsamplekeys(world, "clipRadius") == 3);
+    ASSERT(nanousd_samplekey(world, "clipRadius", 2) == 20.0);
+    int ok = 0;
+    ASSERT(nanousd_samplef(world, "clipRadius", 5.0, &ok) == 10.5f && ok);
+    ASSERT(nanousd_sampled(world, "splineOnly", 5.0, &ok) == 2.0 && ok);
+    nanousd_freeprim(world);
+    nanousd_close(stage);
     TEST_PASS();
 }
 

@@ -244,6 +244,11 @@ static std::optional<Value> GetAttrDefault(NanousdPrim_s* p, const char* name) {
     if (!attr.IsValid()) return std::nullopt;
     const Value* v = attr.GetDefault();
     if (!v) return std::nullopt;
+    if (v->GetTypeId() == TypeId::Duration || v->GetTypeId() == TypeId::TimeCode) {
+        auto def = attr.Get(UsdTimeCode::Default());
+        if (!def.found) return std::nullopt;
+        return std::move(def.value);
+    }
     return *v;
 }
 
@@ -422,17 +427,8 @@ static const char* ArcTypeName(ArcType type) {
     return "unknown";
 }
 
-static bool SafeParseTime(const std::string& key, double& out) {
-    try { out = std::stod(key); return true; } catch (...) { return false; }
-}
-
-static const Dictionary* GetTimeSamples(NanousdPrim_s* p, const char* name) {
-    if (!p || !name) return nullptr;
-    auto attr = p->prim.GetAttribute(name);
-    if (!attr.IsValid()) return nullptr;
-    auto* tsField = attr.GetTimeSamplesField();
-    if (!tsField) return nullptr;
-    return tsField->Get<Dictionary>();
+static UsdAttribute SampleAttribute(NanousdPrim prim, const char* name) {
+    return prim && name ? prim->prim.GetAttribute(name) : UsdAttribute{};
 }
 
 template <typename OutT, typename InT>
@@ -458,9 +454,9 @@ static int ReadVec(NanousdPrim_s* prim, const char* name, OutT* out) {
 
 template <typename VecT, size_t N, typename OutT>
 static int ReadSampleVec(NanousdPrim_s* prim, const char* name, double time, OutT* out) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return 0;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Linear);
+    auto attr = SampleAttribute(prim, name);
+    if (!out || !attr.IsValid()) return 0;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
     auto* v = resolved.value.Get<VecT>();
     if (!v) return 0;
@@ -1053,22 +1049,17 @@ static int be_attribarrayi(NanousdPrim prim, const char* name, int* out, int max
 }
 
 static int be_hassamples(NanousdPrim prim, const char* name) {
-    if (!prim || !name) return 0;
-    auto attr = prim->prim.GetAttribute(name);
-    return attr.HasTimeSamples() ? 1 : 0;
+    return SampleAttribute(prim, name).HasTimeSamples() ? 1 : 0;
 }
 
 static int be_nsamplekeys(NanousdPrim prim, const char* name) {
-    auto* dict = GetTimeSamples(prim, name);
-    return dict ? static_cast<int>(dict->size()) : 0;
+    return static_cast<int>(SampleAttribute(prim, name).GetTimeSampleTimes().size());
 }
 
 static double be_samplekey(NanousdPrim prim, const char* name, int index) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict || index < 0 || index >= static_cast<int>(dict->size())) return 0.0;
-    auto it = dict->begin();
-    std::advance(it, index);
-    return std::stod(it->first);
+    if (index < 0) return 0.0;
+    const auto times = SampleAttribute(prim, name).GetTimeSampleTimes();
+    return static_cast<size_t>(index) < times.size() ? times[index] : 0.0;
 }
 
 // Resolve through the stage so retiming, splines, blocks and value
@@ -1076,8 +1067,7 @@ static double be_samplekey(NanousdPrim prim, const char* name, int index) {
 template <class T>
 static T SampleScalar(NanousdPrim prim, const char* name, double time, int* ok) {
     if (ok) *ok = 0;
-    if (!prim || !name) return T{};
-    auto attr = prim->prim.GetAttribute(name);
+    auto attr = SampleAttribute(prim, name);
     if (!attr.IsValid()) return T{};
     auto sample = attr.Get(UsdTimeCode(time));
     if (!sample.found) return T{};
@@ -1298,7 +1288,7 @@ static int be_layer_attr_nsamples(NanousdStage stage, int layerIdx,
             auto* val = spec->GetField(FieldNames::timeSamples);
             if (!val) return false;
             // timeSamples are stored as a Dictionary keyed by stringified
-            // time (see GetTimeSamples / the usda+usdc parsers), one entry
+            // time (see the USDA and USDC parsers), one entry
             // per sample -- NOT as a TimeSamples value.
             auto* ts = val->Get<Dictionary>();
             if (!ts) return false;
@@ -1651,9 +1641,9 @@ static int be_samplev2f(NanousdPrim prim, const char* name, double time, float o
 static int be_samplearrayf(NanousdPrim prim, const char* name, double time,
                             float* out, int maxlen) {
     if (!out || maxlen <= 0) return -1;
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return -1;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Held);
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return -1;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
     const auto& val = resolved.value;
     if (!val.IsArray()) return -1;
@@ -1758,9 +1748,9 @@ static int be_samplearrayf(NanousdPrim prim, const char* name, double time,
 static int be_samplearrayd(NanousdPrim prim, const char* name, double time,
                             double* out, int maxlen) {
     if (!out || maxlen <= 0) return -1;
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return -1;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Held);
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return -1;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
     const auto& val = resolved.value;
     if (!val.IsArray()) return -1;
@@ -1841,9 +1831,9 @@ static int be_samplearrayd(NanousdPrim prim, const char* name, double time,
 static int be_samplearrayi(NanousdPrim prim, const char* name, double time,
                             int* out, int maxlen) {
     if (!out || maxlen <= 0) return -1;
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) return -1;
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Held);
+    auto attr = SampleAttribute(prim, name);
+    if (!attr.IsValid()) return -1;
+    auto resolved = attr.Get(UsdTimeCode(time));
     if (!resolved.found) return 0;
     const auto& val = resolved.value;
     if (!val.IsArray()) return -1;
