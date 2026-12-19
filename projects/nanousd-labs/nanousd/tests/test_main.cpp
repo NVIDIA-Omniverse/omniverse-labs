@@ -4349,7 +4349,8 @@ void TestMetersPerUnit() {
     {
         const char* usda = R"(#usda 1.0
 (
-    metersPerUnit = 1.0
+    metersPerUnit = 1
+    kilogramsPerUnit = 2
     upAxis = "Z"
 )
 
@@ -4370,6 +4371,10 @@ def Xform "Root" {}
         const auto* axis = read.layer.GetLayerSpec().GetField(GeomTokens::upAxis);
         assert(axis && axis->Get<Token>() && *axis->Get<Token>() == "Z");
         assert(GetUpAxis(read.layer) == "Z");
+        const auto* length = read.layer.GetLayerSpec().GetField(GeomTokens::metersPerUnit);
+        const auto* mass = read.layer.GetLayerSpec().GetField(PhysicsTokens::kilogramsPerUnit);
+        assert(length && length->Get<Double>() && *length->Get<Double>() == 1.0);
+        assert(mass && mass->Get<Double>() && *mass->Get<Double>() == 2.0);
     }
 
     // Test 2: metersPerUnit not authored — fallback to 0.01 (centimeters)

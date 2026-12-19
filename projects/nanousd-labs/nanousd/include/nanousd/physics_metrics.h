@@ -16,7 +16,7 @@ namespace nanousd {
 // into the core Spec/Stage classes.
 //
 // The underlying data is stored as generic fields on the layer
-// spec and parsed by the generic metadata fallback path.
+// spec. The parser reads kilogramsPerUnit as a double.
 // ============================================================
 
 namespace PhysicsTokens {

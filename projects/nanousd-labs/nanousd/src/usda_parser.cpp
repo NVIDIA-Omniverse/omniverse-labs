@@ -808,6 +808,9 @@ private:
                 spec.SetDefaultPrim(Token(ParseQuotedString()));
             } else if (key == "upAxis" && isLayer) {
                 spec.SetField(Token(key), Value(Token(ParseQuotedString())));
+            } else if (isLayer && (key == "metersPerUnit" || key == "kilogramsPerUnit")) {
+                // Integer spellings such as metersPerUnit = 1 still denote doubles.
+                spec.SetField(Token(key), Value(ParseNumber()));
             } else if (key == "customLayerData" && isLayer) {
                 spec.SetField(FieldNames::customLayerData, Value(ParseDictionary()));
             } else if (key == "fallbackPrimTypes" && isLayer) {
