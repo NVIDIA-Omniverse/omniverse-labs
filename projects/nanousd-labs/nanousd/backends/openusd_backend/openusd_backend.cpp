@@ -56,6 +56,7 @@
 #include <limits>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -74,6 +75,8 @@ struct NanousdStage_s {
     UsdStageRefPtr stage;
     std::string error;
     std::vector<UsdPrim> cachedTraversal;
+    // The C caller borrows these strings across successive snapshots.
+    std::unordered_set<std::string> flatStrings;
     bool traversalDirty = true;
 
     mutable std::string cachedRootLayerPath;
@@ -248,6 +251,33 @@ static int be_nprims(NanousdStage stage) {
     return static_cast<int>(stage->cachedTraversal.size());
 }
 
+static int be_traverse_flat(NanousdStage stage, NanousdFlatPrim* out, int max_count) {
+    if (!stage || !stage->IsValid()) return 0;
+    int count = 0;
+    std::vector<int> parents;
+    for (const auto& prim : stage->stage->Traverse(UsdTraverseInstanceProxies())) {
+        const int index = count++;
+        if (!out || index >= max_count) continue;
+
+        const auto path = prim.GetPath();
+        const auto depth = path.GetPathElementCount();
+        while (!parents.empty() && parents.size() >= depth)
+            parents.pop_back();
+
+        auto& rec = out[index];
+        rec.struct_size = static_cast<int>(sizeof(NanousdFlatPrim));
+        rec.path = stage->flatStrings.insert(path.GetString()).first->c_str();
+        rec.type_name = stage->flatStrings.insert(prim.GetTypeName().GetString()).first->c_str();
+        rec.parent_index = parents.empty() ? -1 : parents.back();
+        rec.depth = static_cast<int>(depth);
+        rec.flags = 0;
+        if (prim.IsInstance()) rec.flags |= NANOUSD_FLAT_PRIM_INSTANCE;
+        if (prim.IsInstanceProxy()) rec.flags |= NANOUSD_FLAT_PRIM_INSTANCE_PROXY;
+        parents.push_back(index);
+    }
+    return count;
+}
+
 static NanousdPrim be_prim(NanousdStage stage, int index) {
     if (!stage || !stage->IsValid()) return nullptr;
     stage->EnsureTraversal();
@@ -279,10 +309,16 @@ static NanousdPrim be_defaultprim(NanousdStage stage) {
     return p;
 }
 
+// Explicit child queries can inspect classes, even though the default
+// scene traversal skips their subtrees.
+static auto ChildPredicate() {
+    return UsdTraverseInstanceProxies(UsdPrimIsActive && UsdPrimIsDefined);
+}
+
 static int be_nchildren(NanousdPrim prim) {
     if (!prim || !prim->prim.IsValid()) return 0;
     int count = 0;
-    for (auto child : prim->prim.GetFilteredChildren(UsdTraverseInstanceProxies())) {
+    for (auto child : prim->prim.GetFilteredChildren(ChildPredicate())) {
         (void)child;
         ++count;
     }
@@ -292,7 +328,7 @@ static int be_nchildren(NanousdPrim prim) {
 static NanousdPrim be_child(NanousdPrim prim, int index) {
     if (!prim || !prim->prim.IsValid()) return nullptr;
     int i = 0;
-    for (auto child : prim->prim.GetFilteredChildren(UsdTraverseInstanceProxies())) {
+    for (auto child : prim->prim.GetFilteredChildren(ChildPredicate())) {
         if (i == index) {
             auto* c = new NanousdPrim_s;
             c->prim = child;
@@ -307,7 +343,7 @@ static NanousdPrim be_child(NanousdPrim prim, int index) {
 static NanousdPrim be_childname(NanousdPrim prim, const char* name) {
     if (!prim || !name || !prim->prim.IsValid()) return nullptr;
     auto child = prim->prim.GetChild(TfToken(name));
-    if (!child.IsValid()) return nullptr;
+    if (!child.IsValid() || !child.IsActive() || !child.IsDefined()) return nullptr;
     auto* c = new NanousdPrim_s;
     c->prim = child;
     c->stage = prim->stage;
@@ -2815,7 +2851,7 @@ static NanousdBackend_v1 s_backend = {
     be_authored_attribname,
 
     /* --- Flat traversal, instancing, and composition diagnostics --- */
-    /* traverse_flat */ nullptr,
+    be_traverse_flat,
     be_stage_nprototypes,
     be_stage_prototype,
     be_isinstanceproxy,

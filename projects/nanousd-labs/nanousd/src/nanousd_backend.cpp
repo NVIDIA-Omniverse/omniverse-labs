@@ -82,6 +82,9 @@ struct NanousdStage_s {
             if (!prim.IsValid() || displayPath.IsEmpty()) return;
             UsdPrim recordPrim = stage->GetPrimAtPath(displayPath);
             if (!recordPrim.IsValid()) recordPrim = prim;
+            // The instance root is concrete. Prune the entire branch at
+            // the first class on the path to a proxy.
+            if (recordPrim.GetSpecifier() == Specifier::Class) return;
 
             CachedFlatPrim rec;
             rec.path = displayPath.GetText();
@@ -89,6 +92,7 @@ struct NanousdStage_s {
             rec.parentIndex = parentIndex;
             rec.depth = static_cast<int>(displayPath.GetElements().size());
             rec.flags |= NANOUSD_FLAT_PRIM_INSTANCE_PROXY;
+            if (prim.IsInstance()) rec.flags |= NANOUSD_FLAT_PRIM_INSTANCE;
 
             const int selfIndex = static_cast<int>(cachedFlatTraversal.size());
             cachedFlatTraversal.push_back(std::move(rec));

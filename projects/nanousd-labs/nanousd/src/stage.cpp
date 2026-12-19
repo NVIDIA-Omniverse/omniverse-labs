@@ -3797,10 +3797,19 @@ bool Stage::HasPrimAtPath(const Path& path) const {
 }
 
 std::vector<UsdPrim> Stage::Traverse() const {
+    return TraverseImpl(false);
+}
+
+std::vector<UsdPrim> Stage::TraverseIncludingClasses() const {
+    return TraverseImpl(true);
+}
+
+std::vector<UsdPrim> Stage::TraverseImpl(bool includeClasses) const {
     EnsurePopulated();
     if (AttrTimingEnabled()) g_attrStats.reset();
     auto* self = const_cast<Stage*>(this);
     std::vector<UsdPrim> result;
+    std::vector<Path> abstractBranch;
     result.reserve(populatedPrims_.size());
     for (const auto& record : populatedPrims_) {
         const Path& path = record.path;
@@ -3823,6 +3832,20 @@ std::vector<UsdPrim> Stage::Traverse() const {
             strongestSpec = GetStrongestPrimSpec(&graph_, idx, path);
         }
         if (strongestSpec) {
+            // Population is depth first. Track only the current abstract
+            // branch instead of walking every ancestor of every prim.
+            if (!includeClasses) {
+                if (!abstractBranch.empty()) {
+                    const Path parent = path.GetParentPath();
+                    while (!abstractBranch.empty() && abstractBranch.back() != parent)
+                        abstractBranch.pop_back();
+                }
+                if (!abstractBranch.empty() ||
+                    GetComposedSpecifier(&graph_, idx, path, strongestSpec) == Specifier::Class) {
+                    abstractBranch.push_back(path);
+                    continue;
+                }
+            }
             result.emplace_back(path, path.GetName(), strongestSpec,
                                &self->graph_, idx, size_t(0), this);
         }
@@ -4143,7 +4166,7 @@ static Layer FlattenStageImpl(const Stage& stage, bool keepSplines) {
 
     // Traversal stops at each instance. Save its prototype under an over
     // so the shared geometry does not become a second visible object.
-    auto prims = stage.Traverse();
+    auto prims = stage.TraverseIncludingClasses();
     PathMap<Path> roots;
     size_t nextRoot = 1;
     for (const Path& path : stage.GetPrototypePaths()) {

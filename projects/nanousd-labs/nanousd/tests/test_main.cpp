@@ -3999,6 +3999,17 @@ class "_Abstract"
     assert(abstractChild.IsDefined());
     assert(abstractChild.IsAbstract());
 
+    // A class stays addressable and survives flattening, but neither it
+    // nor its children belong to the default scene traversal.
+    auto prims = stage.Traverse();
+    assert(prims.size() == 2);
+    assert(prims[0].GetPath() == active.GetPath());
+    assert(prims[1].GetPath() == children[0].GetPath());
+    auto flat = FlattenStage(stage);
+    const Spec* cls = flat.GetPrimSpec(abstract.GetPath());
+    assert(cls && cls->GetSpecifier() == Specifier::Class);
+    assert(flat.GetPrimSpec(abstractChild.GetPath()));
+
     std::cout << "  Stage population: OK\n";
 }
 
@@ -4279,6 +4290,12 @@ void TestStageTraversal() {
 def Xform "A"
 {
     def Mesh "D" {}
+    class "Template" {
+        def Xform "Part" {
+            def Mesh "Face" {}
+        }
+        def Scope "Notes" {}
+    }
     def Xform "B"
     {
         def Mesh "C" {}
@@ -4292,6 +4309,7 @@ def Xform "E" {}
     assert(result.success);
     auto stage = Stage::CreateFromComposedLayer(std::move(result.layer));
 
+    assert(stage.TraverseIncludingClasses().size() == 9);
     auto prims = stage.Traverse();
     assert(prims.size() == 5);  // A, D, B, C, E
 

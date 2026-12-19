@@ -3443,8 +3443,58 @@ static void test_specifier_class_reachable(void) {
     float val = nanousd_attribf(cls, "value", &ok);
     ASSERT(ok && fabs(val - 2.0f) < 0.001f);
 
+    ASSERT(nanousd_nchildren(cls) == 1);
+    NanousdPrim child = nanousd_child(cls, 0);
+    ASSERT(child && nanousd_isabstract(child));
+    ASSERT_STR_EQ(nanousd_path(child), "/Abstract/AbstractChild");
+    nanousd_freeprim(child);
     nanousd_freeprim(cls);
+    ASSERT(nanousd_nprims(stage) == 2);
+    ASSERT(nanousd_traverse_flat(stage, NULL, 0) == 2);
     nanousd_close(stage);
+
+    /* A class inside a prototype must not become a visible proxy. */
+    const char* path = tmp_path("nanousd_class_in_instance.usda");
+    FILE* f = fopen(path, "wb");
+    ASSERT(f);
+    fputs("#usda 1.0\n"
+          "over \"Parts\" {\n"
+          "    def Cube \"Rotor\" {}\n"
+          "}\n"
+          "over \"Source\" {\n"
+          "    class \"Template\" {\n"
+          "        def Cube \"Child\" {}\n"
+          "    }\n"
+          "    def Xform \"Body\" (\n"
+          "        instanceable = true\n"
+          "        references = </Parts>\n"
+          "    ) {}\n"
+          "}\n"
+          "def Xform \"Copy\" (\n"
+          "    instanceable = true\n"
+          "    references = </Source>\n"
+          ") {}\n", f);
+    fclose(f);
+    stage = nanousd_open(path);
+    ASSERT(stage && nanousd_isvalid(stage));
+    NanousdFlatPrim flat[3] = {0};
+    ASSERT(nanousd_traverse_flat(stage, flat, 1) == 3);
+    ASSERT_STR_EQ(flat[0].path, "/Copy");
+    ASSERT(flat[1].path == NULL);
+    const char* root = flat[0].path;
+    ASSERT(nanousd_traverse_flat(stage, flat, 3) == 3);
+    ASSERT_STR_EQ(root, "/Copy");
+    ASSERT_STR_EQ(flat[1].path, "/Copy/Body");
+    ASSERT(flat[1].parent_index == 0);
+    ASSERT(flat[0].depth == 1);
+    ASSERT(flat[1].depth == 2);
+    ASSERT(flat[1].flags & NANOUSD_FLAT_PRIM_INSTANCE);
+    ASSERT(flat[1].flags & NANOUSD_FLAT_PRIM_INSTANCE_PROXY);
+    ASSERT_STR_EQ(flat[2].path, "/Copy/Body/Rotor");
+    ASSERT(flat[2].parent_index == 1 && flat[2].depth == 3);
+    ASSERT(flat[2].flags == NANOUSD_FLAT_PRIM_INSTANCE_PROXY);
+    nanousd_close(stage);
+    remove(path);
     TEST_PASS();
 }
 
@@ -8140,6 +8190,7 @@ int main(int argc, char** argv) {
         return g_tests_failed > 0 ? 1 : 0;
     }
     if (argc == 2 && strcmp(argv[1], "--read-instances") == 0) {
+        test_specifier_class_reachable();
         test_shared_geometry(0);
         return g_tests_failed > 0 ? 1 : 0;
     }

@@ -450,7 +450,10 @@ public:
     std::vector<UsdPrim> GetRootPrims() const;
     UsdPrim GetPrimAtPath(const Path& path) const;
     bool HasPrimAtPath(const Path& path) const;
+    // The default scene traversal omits classes and their descendants.
     std::vector<UsdPrim> Traverse() const;
+    // Include abstract prims when inspecting or saving authored data.
+    std::vector<UsdPrim> TraverseIncludingClasses() const;
 
     // --- Stage metadata (from resolved root layer spec) ---
 
@@ -518,6 +521,7 @@ private:
                           bool hasPopulationMask);
     void Populate();
     void EnsurePopulated() const;
+    std::vector<UsdPrim> TraverseImpl(bool includeClasses) const;
     bool ShouldPopulate(const Spec& spec) const;
     bool IsInPrototypeNamespace(const Path& path) const;
     bool PopulationMaskIncludes(const Path& path) const;
