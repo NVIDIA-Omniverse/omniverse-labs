@@ -126,6 +126,20 @@ FieldRegistry::FieldRegistry() {
     Register({colorSpace,        TypeId::Token,   false, {S::Attribute}});
     Register({targetPaths,       TypeId::Unknown, false, {S::Relationship},/*isListOp=*/true});
 
+    // Property metadata must not fall through as host-defined fields on
+    // a prim or layer. Keep these scopes in sync with the Sdf spec types.
+    for (const char* key : {"connectability", "constraintTargetIdentifier", "interpolation"})
+        Register({Token(key), TypeId::Token, false, {S::Attribute}});
+    for (const char* key : {"elementSize", "unauthoredValuesIndex"})
+        Register({Token(key), TypeId::Int, false, {S::Attribute}});
+    Register({Token("arraySizeConstraint"), TypeId::Int64, false, {S::Attribute}});
+    Register({Token("weight"), TypeId::Float, false, {S::Attribute}});
+    Register({Token("limits"), TypeId::Dictionary, false, {S::Attribute}});
+    Register({Token("noLoadHint"), TypeId::Bool, false, {S::Relationship}});
+    Register({Token("bindMaterialAs"), TypeId::Token, false, {S::Relationship}});
+    Register({Token("outputName"), TypeId::Token, false, {S::Relationship}});
+    Register({Token("renderType"), TypeId::Token, false, Properties});
+
     // Layer and prim metadata accepted by the interchange writers.
     for (const char* key : {"upAxis", "colorManagementSystem"})
         Register({Token(key), TypeId::Token, false, {S::Layer}});

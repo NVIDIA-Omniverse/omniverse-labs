@@ -4655,6 +4655,7 @@ static void test_write_stage_metadata(void) {
     ASSERT(!nanousd_set_stage_metadatad(stage, "upAxis", 2.0));
     ASSERT(!nanousd_set_stage_metadatas(stage, "customLayerData", "scalar"));
     ASSERT(!nanousd_set_stage_metadatas(stage, "bad key", "x"));
+    ASSERT(!nanousd_set_stage_metadatad(stage, "elementSize", 1.0));
 
     /* Read back */
     int ok = 0;
@@ -5843,6 +5844,8 @@ static void test_prim_metadata(void) {
     ASSERT(!nanousd_set_prim_metadatad(prim, "kind", 2.0));
     ASSERT(!nanousd_set_prim_metadatas(prim, "customData", "scalar"));
     ASSERT(!nanousd_set_prim_metadatad(prim, "metersPerUnit", 1.0));
+    ASSERT(!nanousd_set_prim_metadatas(prim, "interpolation", "vertex"));
+    ASSERT(!nanousd_set_prim_metadata_token(prim, "bindMaterialAs", "strongerThanDescendants"));
     int ok = 0;
     const char* kind = nanousd_prim_metadatas(prim, "kind", &ok);
     ASSERT(ok == 1);
