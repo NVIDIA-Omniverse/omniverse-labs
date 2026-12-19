@@ -2087,7 +2087,11 @@ bool IndexSinglePrimFromArc(const Layer& layer, const Path& sourcePath,
 
     // Propagate hasArcOpinions from the source spec, which the caller already
     // fetched — avoids the redundant GetSpec(sourcePath) we'd otherwise need.
-    const bool specHasArc = sourceSpec && SpecHasArcOpinion(*sourceSpec);
+    // A selected body can introduce another set on this same prim.
+    // Its selection may come from the outer prim rather than this body.
+    const bool specHasArc = sourceSpec && (SpecHasArcOpinion(*sourceSpec) ||
+        (sourceSpec->GetType() == SpecType::Variant &&
+         sourceSpec->HasField(FieldNames::variantSetNames)));
     if (!it->second.hasArcOpinions && specHasArc)
         it->second.hasArcOpinions = true;
 
@@ -2508,8 +2512,8 @@ static VariantSelectionMap ResolveVariantSelections(
         const Layer& layer = graph.GetLayer(entry.layerIndex);
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (sourcePath.IsEmpty()) continue;
-        const auto* spec = layer.GetPrimSpec(sourcePath);
-        if (!spec) continue;
+        const auto* spec = layer.GetSpec(sourcePath);
+        if (!spec || !SpecCanCarryArcs(*spec)) continue;
         const auto* field = spec->GetField(FieldNames::variantSelection);
         if (!field) continue;
         const auto* dict = field->Get<Dictionary>();

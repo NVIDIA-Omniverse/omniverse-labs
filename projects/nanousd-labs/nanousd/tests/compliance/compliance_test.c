@@ -6484,6 +6484,19 @@ static void test_variant_nested_expansion(void) {
     NanousdPrim two = nanousd_childname(number, "two");
     ASSERT(two == NULL);
 
+    /* Sets nested on the same prim can use an outer selection again. */
+    NanousdPrim direct = nanousd_primpath(stage, "/DirectlyNestedVariants");
+    ASSERT(direct != NULL);
+    NanousdPrim sphere = nanousd_childname(direct, "anim_spooky_sphere");
+    ASSERT(sphere != NULL);
+    NanousdPrim nested = nanousd_childname(direct, "anim_spooky_anim_sphere");
+    ASSERT(nested != NULL);
+    ASSERT(nanousd_childname(direct, "anim_default_cone") == NULL);
+    ASSERT(nanousd_childname(direct, "render_spooky_cylinder") == NULL);
+
+    nanousd_freeprim(nested);
+    nanousd_freeprim(sphere);
+    nanousd_freeprim(direct);
     nanousd_freeprim(two);  /* NULL-safe */
     nanousd_freeprim(one);
     nanousd_freeprim(number);
