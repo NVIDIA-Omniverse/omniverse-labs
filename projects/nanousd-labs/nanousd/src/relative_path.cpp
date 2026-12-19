@@ -206,13 +206,12 @@ RelativePath RelativePath::Parse(std::string_view text) {
                 std::size_t save = parser.pos;
                 parser.Advance();
                 if (!parser.AtEnd() && parser.Peek() == '.') {
-                    std::size_t save2 = parser.pos;
                     parser.Advance();
                     if (!parser.AtEnd() && parser.Peek() == '.') {
                         parser.Advance();
                         result.parentCount_++;
                     } else {
-                        parser.pos = save2;
+                        parser.pos = save;  // Keep the slash for "../.property".
                         break;
                     }
                 } else {

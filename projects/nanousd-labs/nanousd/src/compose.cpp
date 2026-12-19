@@ -565,6 +565,34 @@ PrimIndex& CompositionGraph::EnsurePrimIndex(const Path& path) {
     return primIndices[path];
 }
 
+Spec* CompositionGraph::EnsureRootPrim(const Path& path) {
+    if (layers.empty() || !path.IsPrimPath() || path.IsAbsoluteRoot())
+        return nullptr;
+    Layer& root = GetRootLayer();
+    if (auto* spec = root.GetSpec(path))
+        return spec->GetType() == SpecType::Prim ? spec : nullptr;
+
+    // A referenced or sublayer prim can have no spec at all in the root.
+    // Extend the existing stacks in place so handles see the new opinion
+    // immediately. The children are already in the composed child index.
+    std::vector<Path> missing;
+    for (Path p = path; !p.IsAbsoluteRoot() && !root.GetPrimSpec(p); p = p.GetParentPath()) {
+        if (p.IsEmpty() || !GetPrimIndex(p))
+            return nullptr;
+        missing.push_back(p);
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        Spec over(SpecType::Prim);
+        over.SetSpecifier(Specifier::Over);
+        root.SetSpec(*it, std::move(over));
+        OpinionEntry local;
+        local.sourcePath = *it;
+        auto& entries = EnsurePrimIndex(*it).entries;
+        entries.insert(entries.begin(), std::move(local));
+    }
+    return root.GetSpec(path);
+}
+
 void CompositionGraph::SetPrimIndex(const Path& path, PrimIndex pi) {
     primIndices[path] = std::move(pi);
 }

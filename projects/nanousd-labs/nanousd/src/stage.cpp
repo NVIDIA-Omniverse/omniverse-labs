@@ -435,15 +435,17 @@ std::vector<Path> UsdAttribute::GetConnections() const {
 
 Spec* UsdAttribute::GetOrCreateMutableSpec() {
     if (layerIndex_ == kNoLayer) return nullptr;
-    auto* spec = GetMutableLayer().GetSpec(path_);
-    if (spec) return spec;
-    Spec newSpec(SpecType::Attribute);
-    // Populate typeName from schema definition so the USDA writer
-    // can emit a proper type declaration for schema-defined attributes.
-    if (hasSchemaDef_ && !schemaDef_.typeName.empty()) {
-        newSpec.SetTypeName(Token(schemaDef_.typeName));
-    }
-    GetMutableLayer().SetSpec(path_, std::move(newSpec));
+    if (auto* spec = GetMutableLayer().GetSpec(path_))
+        return spec->GetType() == SpecType::Attribute ? spec : nullptr;
+    // Carry the declaration across, leaving the weaker value in its layer.
+    Spec attr(SpecType::Attribute);
+    attr.SetTypeName(GetTypeName());
+    if (IsCustom()) attr.SetCustom(true);
+    if (GetVariability() == Variability::Uniform)
+        attr.SetVariability(Variability::Uniform);
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_.GetPrimPath()))
+        return nullptr;
+    GetMutableLayer().SetSpec(path_, std::move(attr));
     return GetMutableLayer().GetSpec(path_);
 }
 
@@ -500,6 +502,8 @@ bool UsdAttribute::ClearTimeSamples() {
 bool UsdAttribute::Block() {
     auto* spec = GetOrCreateMutableSpec();
     if (!spec) return false;
+    spec->RemoveField(FieldNames::timeSamples);
+    spec->RemoveField(FieldNames::spline);
     spec->SetField(FieldNames::defaultValue, Value(ValueBlock{}));
     spec_ = GetMutableLayer().GetAttributeSpec(path_);
     return true;
@@ -515,6 +519,7 @@ UsdAttribute UsdPrim::CreateAttribute(const Token& name,
     if (layerIndex_ == kNoLayer || path_.IsEmpty()) return {};
     Path propPath = path_.AppendProperty(name);
     if (propPath.IsEmpty()) return {};
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_)) return {};
 
     auto* existing = GetMutableLayer().GetAttributeSpec(propPath);
     if (existing) {
@@ -534,6 +539,7 @@ UsdRelationship UsdPrim::CreateRelationship(const Token& name) {
     if (layerIndex_ == kNoLayer || path_.IsEmpty()) return {};
     Path propPath = path_.AppendProperty(name);
     if (propPath.IsEmpty()) return {};
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_)) return {};
 
     auto* existing = GetMutableLayer().GetRelationshipSpec(propPath);
     if (existing) {
@@ -562,8 +568,8 @@ bool UsdPrim::ApplyAPI(const Token& schemaName) {
     ListOp<Token> newOp;
     newOp.SetPrependedItems({schemaName});
 
-    // Get the spec to write to
-    auto* spec = GetMutableLayer().GetPrimSpec(path_);
+    auto* spec = layerIndex_ == 0 ? graph_->EnsureRootPrim(path_)
+                                 : GetMutableLayer().GetSpec(path_);
     if (!spec) return false;
 
     // Combine with existing
@@ -573,8 +579,7 @@ bool UsdPrim::ApplyAPI(const Token& schemaName) {
             newOp = newOp.Combine(*existingOp);
         }
     }
-    const_cast<Spec*>(spec)->SetField(FieldNames::apiSchemas,
-                                       Value(std::move(newOp)));
+    spec->SetField(FieldNames::apiSchemas, Value(std::move(newOp)));
     if (graph_) graph_->InvalidatePrimDefCache(path_.GetText());
     return true;
 }
@@ -588,14 +593,20 @@ bool UsdPrim::ApplyAPI(const Token& schemaName,
 
 Spec* UsdRelationship::GetOrCreateMutableSpec() {
     if (layerIndex_ == kNoLayer) return nullptr;
-    auto* spec = GetMutableLayer().GetSpec(path_);
-    if (spec) return spec;
+    if (auto* spec = GetMutableLayer().GetSpec(path_))
+        return spec->GetType() == SpecType::Relationship ? spec : nullptr;
+    if (layerIndex_ == 0 && !graph_->EnsureRootPrim(path_.GetPrimPath()))
+        return nullptr;
     Spec newSpec(SpecType::Relationship);
+    if (IsCustom()) newSpec.SetCustom(true);
     GetMutableLayer().SetSpec(path_, std::move(newSpec));
     return GetMutableLayer().GetSpec(path_);
 }
 
 bool UsdRelationship::SetTargets(const std::vector<Path>& targets) {
+    for (const auto& target : targets) {
+        if (target.IsEmpty() || target.IsAbsoluteRoot()) return false;
+    }
     auto* spec = GetOrCreateMutableSpec();
     if (!spec) return false;
     ListOp<Path> op;
@@ -606,11 +617,25 @@ bool UsdRelationship::SetTargets(const std::vector<Path>& targets) {
 }
 
 bool UsdRelationship::AddTarget(const Path& target) {
+    if (target.IsEmpty() || target.IsAbsoluteRoot()) return false;
     auto* spec = GetOrCreateMutableSpec();
     if (!spec) return false;
-    auto existing = GetTargets();
-    existing.push_back(target);
-    return SetTargets(existing);
+
+    // AddTarget edits the back of the local prepend list. Turning the
+    // composed targets into an explicit list would freeze weaker layers.
+    ListOp<Path> op;
+    if (const auto* field = spec->GetField(FieldNames::targetPaths)) {
+        if (const auto* current = field->Get<ListOp<Path>>()) op = *current;
+        else if (field->IsBlock()) op.SetExplicitItems({});
+    }
+    auto items = op.IsExplicit() ? op.GetExplicitItems() : op.GetPrependedItems();
+    items.erase(std::remove(items.begin(), items.end(), target), items.end());
+    items.push_back(target);
+    if (op.IsExplicit()) op.SetExplicitItems(std::move(items));
+    else op.SetPrependedItems(std::move(items));
+    spec->SetField(FieldNames::targetPaths, Value(std::move(op)));
+    spec_ = GetMutableLayer().GetRelationshipSpec(path_);
+    return true;
 }
 
 bool UsdRelationship::ClearTargets() {

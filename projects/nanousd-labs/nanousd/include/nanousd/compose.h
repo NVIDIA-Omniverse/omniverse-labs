@@ -196,6 +196,9 @@ struct CompositionGraph {
     PrimIndex& EnsurePrimIndex(const Path& path);    // existing-or-default
     void SetPrimIndex(const Path& path, PrimIndex pi); // overwrite
 
+    // Add a local over for an existing composed prim when authoring into the root.
+    Spec* EnsureRootPrim(const Path& path);
+
     // --- Composed child index ---
 
     // Build parent→child-name index from primIndices (call after composition).

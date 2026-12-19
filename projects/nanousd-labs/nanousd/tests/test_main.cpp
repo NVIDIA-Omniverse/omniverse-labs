@@ -8936,6 +8936,53 @@ void TestListOpGetItemsOverlap() {
 // Write Operations
 // ============================================================
 
+void TestEditThroughReference() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Source" {
+    def "Mount" {
+        def Xform "Wheel" {
+            custom double radius = 8
+            rel drive = </Source>
+        }
+    }
+}
+def "Left" (references = </Source>) {}
+def "Right" (references = </Source>) {}
+)");
+    assert(parsed.success);
+    auto composed = Compose(parsed.layer, "");
+    assert(composed.success);
+    auto stage = Stage::CreateFromComposedLayer(std::move(composed.graph));
+    const Path path = Path::Parse("/Left/Mount/Wheel");
+    auto wheel = stage.GetPrimAtPath(path);
+    auto radius = wheel.GetAttribute("radius");
+    assert(radius.Set(Value(Double(9))));
+    auto check = [&] {
+        for (const auto& root : {"/Source", "/Left", "/Right"}) {
+            auto part = stage.GetPrimAtPath(Path::Parse(std::string(root) + "/Mount/Wheel"));
+            assert(part.GetTypeName() == Token("Xform"));
+            auto attr = part.GetAttribute("radius");
+            assert(attr.GetTypeName() == Token("double") && attr.IsCustom());
+            const auto* value = attr.GetDefault();
+            assert(value && value->Get<Double>());
+            assert(*value->Get<Double>() == (part.GetPath() == path ? 9 : 8));
+        }
+    };
+    check();
+    const Layer& layer = stage.GetComposedLayer();
+    for (const Path& p : {path, path.GetParentPath()}) {
+        const auto* spec = layer.GetPrimSpec(p);
+        assert(spec && spec->GetSpecifier() == Specifier::Over);
+    }
+    assert(wheel.GetRelationship("drive").SetTargets({Path::Parse("/Right")}));
+    assert(stage.Recompose());
+    check();
+    auto part = stage.GetPrimAtPath(path);
+    assert(part.GetRelationship("drive").GetTargets() == std::vector<Path>{Path::Parse("/Right")});
+    assert(part.GetAttribute("radius").ClearDefault());
+    assert(*part.GetAttribute("radius").GetDefault()->Get<Double>() == 8);
+}
+
 void TestWriteScalarDefaults() {
     std::cout << "  Write scalar defaults: ";
     // Parse a simple USDA with an Xform prim
@@ -11943,6 +11990,7 @@ int main() {
     TestUsdzPackageWrite();
 
     std::cout << "\n=== Write Operations ===\n";
+    TestEditThroughReference();
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();

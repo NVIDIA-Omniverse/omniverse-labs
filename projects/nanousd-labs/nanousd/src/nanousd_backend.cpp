@@ -6,6 +6,7 @@
 #include "nanousd/nanousd.h"
 #include "nanousd/asset_resolver.h"
 #include "nanousd/geom_metrics.h"
+#include "nanousd/relative_path.h"
 #include "nanousd/resource.h"
 #include "nanousd/usdc_writer.h"
 #include "nanousd/usda_writer.h"
@@ -142,6 +143,11 @@ struct NanousdPrim_s {
     // Resolve layer index through the graph (COW-safe)
     Layer& GetMutableLayer() {
         return stage->stage->GetGraph().GetMutableLayer(layerIndex);
+    }
+
+    Spec* GetEditSpec(const Path& path) {
+        return layerIndex == 0 ? stage->stage->GetGraph().EnsureRootPrim(path)
+                               : GetMutableLayer().GetSpec(path);
     }
 
     mutable std::string cachedPath;
@@ -669,7 +675,7 @@ static const char* be_kind(NanousdPrim prim) {
 }
 
 static int be_isactive(NanousdPrim prim) {
-    return (prim && prim->prim.IsActive()) ? 1 : 0;
+    return (prim && prim->prim.IsValid() && prim->prim.IsActive()) ? 1 : 0;
 }
 
 static int be_isdefined(NanousdPrim prim) {
@@ -2538,15 +2544,30 @@ static int be_create_rel(NanousdPrim prim, const char* name) {
     return 1;
 }
 
+static Path RelationshipTarget(NanousdPrim prim, const char* text) {
+    if (!text) return {};
+    Path path = RelativePath::Parse(text).Anchor(prim->prim.GetPath());
+    if (path.IsAbsoluteRoot()) return {};
+    if (!path.HasVariantSelections()) return path;
+
+    // A target identifies the composed object, independent of its variant.
+    Path result = Path::AbsoluteRoot();
+    for (const auto& part : path.GetElements())
+        result = result.AppendChild(part.name);
+    return path.HasProperty() ? result.AppendProperty(path.GetPropertyName()) : result;
+}
+
 static int be_set_reltargets(NanousdPrim prim, const char* name,
                               const char** targets, int count) {
-    if (!prim || !name || !targets) return 0;
+    if (!prim || !name || count < 0 || (count && !targets)) return 0;
     auto rel = prim->prim.GetRelationship(name);
     if (!rel.IsValid()) return 0;
     std::vector<Path> paths;
     paths.reserve(count);
     for (int i = 0; i < count; ++i) {
-        if (targets[i]) paths.push_back(Path::Parse(targets[i]));
+        Path target = RelationshipTarget(prim, targets[i]);
+        if (target.IsEmpty()) return 0;
+        paths.push_back(std::move(target));
     }
     return rel.SetTargets(paths) ? 1 : 0;
 }
@@ -2555,7 +2576,7 @@ static int be_add_reltarget(NanousdPrim prim, const char* name, const char* targ
     if (!prim || !name || !target) return 0;
     auto rel = prim->prim.GetRelationship(name);
     if (!rel.IsValid()) return 0;
-    return rel.AddTarget(Path::Parse(target)) ? 1 : 0;
+    return rel.AddTarget(RelationshipTarget(prim, target)) ? 1 : 0;
 }
 
 static int be_clear_reltargets(NanousdPrim prim, const char* name) {
@@ -2593,7 +2614,7 @@ static Specifier SpecifierFromString(const char* s) {
 
 static int be_set_specifier(NanousdPrim prim, const char* specifier) {
     if (!prim || !specifier || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
+    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
     spec->SetSpecifier(SpecifierFromString(specifier));
     if (prim->stage) prim->stage->traversalDirty = true;
@@ -2621,7 +2642,7 @@ static int be_add_reference(NanousdPrim prim, const char* assetPath,
     if (!prim->stage->IsValid()) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
 
     // Build the reference
@@ -2664,7 +2685,7 @@ static int be_add_payload(NanousdPrim prim, const char* assetPath,
     if (!prim || !prim->stage || !prim->stage->IsValid()) return 0;
 
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
 
     Reference ref;  // Payload == Reference (per value.h)
@@ -2695,7 +2716,7 @@ static int be_add_listop_path(NanousdPrim prim, const Token& field,
     if (!primPath || primPath[0] == '\0') return 0;
 
     Path here = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(here));
+    auto* spec = prim->GetEditSpec(here);
     if (!spec) return 0;
 
     Path target = Path::Parse(primPath);
@@ -2802,7 +2823,7 @@ static int be_set_active(NanousdPrim prim, int active) {
      * is invalid and only prim->path still names the spec to reactivate. */
     Path path = prim->prim.IsValid() ? prim->prim.GetPath() : prim->path;
     if (path.IsEmpty()) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
     spec->SetActive(active != 0);
     if (!prim->stage->stage->Recompose()) return 0;
@@ -2813,7 +2834,7 @@ static int be_set_active(NanousdPrim prim, int active) {
 static int be_set_instanceable(NanousdPrim prim, int instanceable) {
     if (!prim || !prim->stage || !prim->stage->IsValid()) return 0;
     Path path = prim->prim.GetPath();
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(path));
+    auto* spec = prim->GetEditSpec(path);
     if (!spec) return 0;
     spec->SetInstanceable(instanceable != 0);
     if (!prim->stage->stage->Recompose()) return 0;
@@ -3152,7 +3173,7 @@ static double be_prim_metadatad(NanousdPrim prim, const char* key, int* ok) {
 
 static int be_set_prim_metadatas(NanousdPrim prim, const char* key, const char* value) {
     if (!prim || !key || !value || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
+    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
     spec->SetField(Token(key), Value(String(value)));
     prim->InvalidateCache();
@@ -3161,7 +3182,7 @@ static int be_set_prim_metadatas(NanousdPrim prim, const char* key, const char* 
 
 static int be_set_prim_metadatad(NanousdPrim prim, const char* key, double value) {
     if (!prim || !key || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
+    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
     spec->SetField(Token(key), Value(Double(value)));
     prim->InvalidateCache();
@@ -3170,7 +3191,7 @@ static int be_set_prim_metadatad(NanousdPrim prim, const char* key, double value
 
 static int be_set_prim_metadata_token(NanousdPrim prim, const char* key, const char* value) {
     if (!prim || !key || !value || !prim->stage) return 0;
-    auto* spec = const_cast<Spec*>(prim->GetMutableLayer().GetPrimSpec(prim->prim.GetPath()));
+    auto* spec = prim->GetEditSpec(prim->prim.GetPath());
     if (!spec) return 0;
     spec->SetField(Token(key), Value(Token(value)));
     prim->InvalidateCache();
