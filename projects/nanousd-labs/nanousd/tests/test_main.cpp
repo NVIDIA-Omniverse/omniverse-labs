@@ -8941,6 +8941,25 @@ def Xform "Root" {
     std::cout << "OK\n";
 }
 
+void TestUsdcLiteralBlockSizes() {
+    auto empty = WriteUsdc(Layer{});
+    assert(ParseUsdc(empty.data(), empty.size()).success);
+
+    // Both the token section and the field table can exceed 64 KiB.
+    std::string label(70000, 'x');
+    auto parsed = ParseUsda("#usda 1.0\ndef \"Root\" {\n    string label = \"" +
+                            label + "\"\n}\n");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    auto* spec = read.layer.GetAttributeSpec(Path::Parse("/Root.label"));
+    assert(spec);
+    auto* value = spec->GetField(FieldNames::defaultValue);
+    assert(value && value->Get<String>() && *value->Get<String>() == label);
+    std::cout << "  USDC literal block sizes: OK\n";
+}
+
 void TestWriteSampledValuesAndDictionaries() {
     auto parsed = ParseUsda(R"(#usda 1.0
 def Xform "Root" (
@@ -11534,6 +11553,7 @@ int main() {
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();
+    TestUsdcLiteralBlockSizes();
     TestWriteSampledValuesAndDictionaries();
     TestWriteClearAndBlock();
     TestWriteCreateAttribute();

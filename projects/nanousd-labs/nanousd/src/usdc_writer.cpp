@@ -47,93 +47,24 @@ namespace nanousd {
 namespace {
 
 // ---------------------------------------------------------------
-// LZ4 block compressor — simple store-as-literal fallback.
-// The spec only requires LZ4 *decompression* compatibility.
-// We implement a minimal LZ4 block *encoder* that produces valid
-// LZ4 blocks that any LZ4 decoder can handle.  We use the
-// "all-literal" encoding: each block is one or more copy-commands
-// with no back-references.  This is valid LZ4 and keeps the writer
-// simple while producing files the parser can read.
-//
-// LZ4 block format (one sequence):
-//   token byte: high nibble = literal len, low nibble = match len - 4
-//   if literal len >= 15: extra bytes summed until < 255
-//   literal bytes
-//   (match offset, match len — omitted for final sequence)
+// Crate single-block compression (spec 16.3.7.1). An LZ4 sequence
+// without a match must be the last sequence, so emit one literal run.
+// The length extends with as many 255 bytes as necessary, followed
+// by a byte smaller than 255. Even an empty block needs a token.
 // ---------------------------------------------------------------
 
-// Encode `src` as a literal-only LZ4 block into `dst`.
-// Returns number of bytes written.  dst must be large enough
-// (safe upper bound: srcLen + srcLen/255 + 16).
-static size_t Lz4EncodeBlock(const uint8_t* src, size_t srcLen,
-                              uint8_t* dst, size_t dstCapacity) {
-    // We emit one big literal sequence (possibly split into 65535-byte chunks
-    // so that the literal length field never needs more than a few extra bytes).
-    size_t outPos = 0;
-    size_t inPos  = 0;
-
-    while (inPos < srcLen) {
-        size_t remaining  = srcLen - inPos;
-        // Each sequence can hold up to 65535 + 15 literals, but to keep it
-        // simple we cap at 65535 bytes per sequence.
-        size_t litLen = remaining > 65535u ? 65535u : remaining;
-
-        // Token byte
-        uint8_t tokenHigh = (litLen >= 15) ? 15 : static_cast<uint8_t>(litLen);
-        if (outPos + 1 > dstCapacity) return 0;
-        dst[outPos++] = static_cast<uint8_t>(tokenHigh << 4);
-
-        // Extra literal length bytes
-        if (litLen >= 15) {
-            size_t extra = litLen - 15;
-            while (extra >= 255) {
-                if (outPos + 1 > dstCapacity) return 0;
-                dst[outPos++] = 255;
-                extra -= 255;
-            }
-            if (outPos + 1 > dstCapacity) return 0;
-            dst[outPos++] = static_cast<uint8_t>(extra);
-        }
-
-        // Literal data
-        if (outPos + litLen > dstCapacity) return 0;
-        std::memcpy(dst + outPos, src + inPos, litLen);
-        outPos += litLen;
-        inPos  += litLen;
-
-        // For all sequences except the final one we must emit a match.
-        // Since we don't have a final match anyway (LZ4 spec: last sequence
-        // has no match) this is only needed for intermediate sequences.
-        // However, because we're producing single-literal sequences of ≤65535
-        // bytes we only ever produce one sequence for reasonable files, so we
-        // just let the loop handle it.  The loop will exit after one iteration
-        // in the common case.
-    }
-
-    return outPos;
-}
-
-// Encode `data` into a "chunked LZ4" buffer as expected by the parser's
-// Lz4DecompressChunked: first byte = 0 (single-block mode), then LZ4 block.
 static std::vector<uint8_t> MakeLz4ChunkedBuffer(const uint8_t* data,
                                                   size_t dataLen) {
-    size_t maxEncoded = dataLen + dataLen / 255 + 32;
-    std::vector<uint8_t> encoded(maxEncoded);
-    size_t encLen = Lz4EncodeBlock(data, dataLen,
-                                   encoded.data(), maxEncoded);
-    if (encLen == 0 && dataLen > 0) {
-        // Should not happen; fall back to uncompressible copy
-        // (shouldn't occur in practice)
-        encoded.resize(dataLen + 1);
-        encoded[0] = 0;
-        std::memcpy(encoded.data() + 1, data, dataLen);
-        return encoded;
-    }
-    // Prepend the chunk-indicator byte (0 = single block)
     std::vector<uint8_t> result;
-    result.reserve(1 + encLen);
-    result.push_back(0);
-    result.insert(result.end(), encoded.begin(), encoded.begin() + encLen);
+    result.reserve(dataLen + dataLen / 255 + 3);
+    result.push_back(0);  // single block
+    result.push_back(static_cast<uint8_t>(std::min<size_t>(dataLen, 15) << 4));
+    if (dataLen >= 15) {
+        size_t extra = dataLen - 15;
+        result.insert(result.end(), extra / 255, uint8_t(255));
+        result.push_back(static_cast<uint8_t>(extra % 255));
+    }
+    if (dataLen) result.insert(result.end(), data, data + dataLen);
     return result;
 }
 
@@ -145,6 +76,9 @@ template <typename IntT>
 static std::vector<uint8_t> EncodeCompressedInts(const std::vector<IntT>& values) {
     using SignedT = typename std::make_signed<IntT>::type;
     size_t n = values.size();
+
+    // An empty table has no common delta. Its decompressed size is zero.
+    if (!n) return MakeLz4ChunkedBuffer(nullptr, 0);
 
     // Convert to delta array
     std::vector<SignedT> deltas(n);
@@ -250,15 +184,6 @@ static std::vector<uint8_t> EncodeCompressedInts(const std::vector<IntT>& values
 template <typename IntT>
 static void WriteCompressedInts(std::vector<uint8_t>& out,
                                 const std::vector<IntT>& values) {
-    if (values.empty()) {
-        // Write compressed size = 0 (but we still need valid LZ4 data)
-        // The parser checks CanRead(compressedSize) first, so size=0 is fine.
-        uint64_t zero = 0;
-        uint8_t buf[8];
-        std::memcpy(buf, &zero, 8);
-        out.insert(out.end(), buf, buf + 8);
-        return;
-    }
     std::vector<uint8_t> compressed = EncodeCompressedInts(values);
     uint64_t compSize = compressed.size();
     uint8_t buf[8];
