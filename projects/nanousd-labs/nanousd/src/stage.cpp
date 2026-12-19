@@ -1714,7 +1714,8 @@ bool PrimAndAncestorsAreActive(const CompositionGraph* graph,
     return true;
 }
 
-bool PrimAndAncestorsAreDefined(const CompositionGraph* graph,
+bool PrimAndAncestorsAreDefined(const Stage* stage,
+                                const CompositionGraph* graph,
                                 const PrimIndex* primIndex,
                                 const Path& primPath,
                                 const Spec* fallbackSpec) {
@@ -1729,7 +1730,10 @@ bool PrimAndAncestorsAreDefined(const CompositionGraph* graph,
             (path == primPath) ? primIndex : graph->GetPrimIndex(path);
         const Spec* specFallback = (path == primPath) ? fallbackSpec : nullptr;
         Specifier spec = GetComposedSpecifier(graph, idx, path, specFallback);
-        if (!IsDefiningSpecifier(spec)) return false;
+        // A prototype root is created by the stage. Its source can be
+        // an over with no defining opinion, as in a flattened layer.
+        if (!IsDefiningSpecifier(spec))
+            return stage && stage->IsPrototypeRoot(path);
         path = path.GetParentPath();
     }
     return true;
@@ -2065,7 +2069,7 @@ std::optional<Value> UsdPrim::GetPrimMetadata(const Token& fieldName) const {
 bool UsdPrim::IsDefined() const {
     // Stage Population: a prim is defined when its resolved specifier and
     // every ancestor's resolved specifier are defining (def or class).
-    return PrimAndAncestorsAreDefined(graph_, primIndex_, path_, spec_);
+    return PrimAndAncestorsAreDefined(stage_, graph_, primIndex_, path_, spec_);
 }
 
 bool UsdPrim::IsAbstract() const {
@@ -3599,8 +3603,11 @@ void Stage::Populate() {
                     if (it == keyToPrototype.end()) {
                         if (timing) protosCreated++;
                         // First instance with this key — create prototype
-                        Token protoName("__Prototype_" + std::to_string(prototypeCounter++));
-                        Path protoPath = Path::AbsoluteRoot().AppendChild(protoName);
+                        Path protoPath;
+                        do {
+                            Token name("__Prototype_" + std::to_string(prototypeCounter++));
+                            protoPath = Path::AbsoluteRoot().AppendChild(name);
+                        } while (graph_.GetPrimIndex(protoPath));
                         prototypePaths_.push_back(protoPath);
                         prototypeRoots_.insert(protoPath);
                         keyToPrototype[key] = protoPath;
@@ -3731,7 +3738,7 @@ UsdPrim Stage::GetPrimAtPath(const Path& path) const {
     const Spec* strongestSpec = GetStrongestPrimSpec(&graph_, idx, path);
     if (!strongestSpec) return {};
 
-    if (!PrimAndAncestorsAreDefined(&graph_, idx, path, strongestSpec))
+    if (!PrimAndAncestorsAreDefined(this, &graph_, idx, path, strongestSpec))
         return {};
     if (!PrimAndAncestorsAreActive(&graph_, idx, path, strongestSpec))
         return {};
@@ -3960,6 +3967,28 @@ static std::optional<Value> ResolveFlattenDefaultValue(
     return std::nullopt;
 }
 
+// Keep one copy of each shared subtree. A prototype's root opinions are
+// already composed onto its instances, so only its children belong here.
+static void CollectPrototypeChildren(const UsdPrim& parent, std::vector<UsdPrim>& prims) {
+    for (const auto& child : parent.GetChildren()) {
+        prims.push_back(child);
+        CollectPrototypeChildren(child, prims);
+    }
+}
+
+// Map paths in prototype space to the hidden roots in the output layer.
+// A connection may name a property on a prim in the same subtree.
+static Path FlattenedPath(const Path& path, const PathMap<Path>& roots) {
+    if (roots.empty()) return path;
+    Path root = path.GetPrimPath();
+    if (root.IsEmpty() || root.IsAbsoluteRoot()) return path;
+    while (!root.GetParentPath().IsAbsoluteRoot()) root = root.GetParentPath();
+    auto it = roots.find(root);
+    if (it == roots.end()) return path;
+    Path prim = RemapRoot(path.GetPrimPath(), root, it->second);
+    return path.IsPropertyPath() ? prim.AppendProperty(path.GetPropertyName()) : prim;
+}
+
 Layer FlattenStage(const Stage& stage) {
     Layer flat;
 
@@ -3988,8 +4017,25 @@ Layer FlattenStage(const Stage& stage) {
         flat.GetLayerSpec() = std::move(layerSpec);
     }
 
-    // Walk all populated prims
+    // Traversal stops at each instance. Save its prototype under an over
+    // so the shared geometry does not become a second visible object.
     auto prims = stage.Traverse();
+    PathMap<Path> roots;
+    size_t nextRoot = 1;
+    for (const Path& path : stage.GetPrototypePaths()) {
+        Path output;
+        do {
+            Token name("Flattened_Prototype_" + std::to_string(nextRoot++));
+            output = Path::AbsoluteRoot().AppendChild(name);
+        } while (graph.GetPrimIndex(output));
+
+        Spec source(SpecType::Prim);
+        source.SetSpecifier(Specifier::Over);
+        flat.SetSpec(output, std::move(source));
+        roots.emplace(path, output);
+        CollectPrototypeChildren(stage.GetPrimAtPath(path), prims);
+    }
+
     for (const auto& prim : prims) {
         Path primPath = prim.GetPath();
         const PrimIndex* primIdx = graph.GetPrimIndex(primPath);
@@ -4081,7 +4127,17 @@ Layer FlattenStage(const Stage& stage) {
                 break;
             }
         }
-        flat.SetSpec(primPath, std::move(flatPrimSpec));
+        if (!roots.empty()) {
+            auto it = roots.find(stage.GetPrototypePath(primPath));
+            if (it != roots.end()) {
+                Reference ref;
+                ref.primPath = it->second;
+                flatPrimSpec.SetField(FieldNames::references,
+                    Value(ListOp<Reference>::CreateExplicit({ref})));
+            }
+        }
+        const Path output = FlattenedPath(primPath, roots);
+        flat.SetSpec(output, std::move(flatPrimSpec));
 
         // Flatten each property (only those authored in at least one layer)
         UsdPrim valuePrim = stage.GetPrimAtPath(primPath);
@@ -4136,11 +4192,13 @@ Layer FlattenStage(const Stage& stage) {
                 }
                 auto targets = prim.GetRelationship(propName).GetTargets();
                 if (!targets.empty()) {
+                    for (auto& target : targets)
+                        target = FlattenedPath(target, roots);
                     flatRelSpec.SetField(
                         FieldNames::targetPaths,
                         Value(ListOp<Path>::CreateExplicit(std::move(targets))));
                 }
-                flat.SetSpec(propPath, std::move(flatRelSpec));
+                flat.SetSpec(output.AppendProperty(propName), std::move(flatRelSpec));
             } else {
                 // Flatten attribute: emit the sampled value artifact. The
                 // dynamic value fields are resolved below rather than copied.
@@ -4204,13 +4262,15 @@ Layer FlattenStage(const Stage& stage) {
 
                 auto connections = attr.GetConnections();
                 if (!connections.empty()) {
+                    for (auto& connection : connections)
+                        connection = FlattenedPath(connection, roots);
                     flatAttrSpec.SetField(
                         FieldNames::connectionPaths,
                         Value(ListOp<Path>::CreateExplicit(
                             std::move(connections))));
                 }
 
-                flat.SetSpec(propPath, std::move(flatAttrSpec));
+                flat.SetSpec(output.AppendProperty(propName), std::move(flatAttrSpec));
             }
         }
     }

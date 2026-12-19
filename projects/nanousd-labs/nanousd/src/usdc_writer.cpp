@@ -1491,7 +1491,9 @@ private:
         valueData_.WriteU8(header);
 
         auto writeRef = [this](const Reference& ref) {
-            uint32_t assetIdx = ref.assetPath ? strings_.AddOrGet(*ref.assetPath, tokens_) : 0u;
+            // Internal references use the empty string. Index zero may
+            // already belong to a different string in this crate.
+            uint32_t assetIdx = strings_.AddOrGet(ref.assetPath.value_or(""), tokens_);
             uint32_t primIdx = 0;
             if (ref.primPath) {
                 paths_.EnsureAncestors(*ref.primPath);

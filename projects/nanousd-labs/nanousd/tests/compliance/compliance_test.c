@@ -6170,6 +6170,61 @@ static void test_isinstance(void) {
     TEST_PASS();
 }
 
+static void test_shared_geometry_roundtrip(void) {
+    NanousdStage stage = nanousd_open("tests/composition/instancing_over.usda");
+    ASSERT(stage && nanousd_isvalid(stage));
+
+    /* Each save consumes the previous writer's output. */
+    const char* files[] = {"nanousd_shared.usda", "nanousd_shared.usdc",
+                           "nanousd_shared.usdz"};
+    int (*writers[])(NanousdStage, const char*) = {
+        nanousd_write_usda, nanousd_write_usdc, nanousd_write_usdz
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        ASSERT(nanousd_stage_nprototypes(stage) == 1);
+        NanousdPrim proto = nanousd_stage_prototype(stage, 0);
+        ASSERT(proto && nanousd_isprototype(proto));
+        ASSERT(nanousd_ninstances(proto) == 2);
+        ASSERT(nanousd_nchildren(proto) == 1);
+        nanousd_freeprim(proto);
+
+        NanousdPrim marker = nanousd_primpath(stage, "/Flattened_Prototype_1");
+        ASSERT(marker && strcmp(nanousd_typename(marker), "Scope") == 0);
+        nanousd_freeprim(marker);
+
+        const char* paths[] = {"/West", "/East"};
+        for (int j = 0; j < 2; ++j) {
+            int ok = 0;
+            NanousdPrim mount = nanousd_primpath(stage, paths[j]);
+            ASSERT(mount && nanousd_isinstance(mount));
+            ASSERT(nanousd_attribi(mount, "side", &ok) == j + 1 && ok);
+            nanousd_freeprim(mount);
+
+            char path[64];
+            snprintf(path, sizeof(path), "%s/Assembly/Bolt", paths[j]);
+            NanousdPrim bolt = nanousd_primpath(stage, path);
+            ASSERT(bolt && nanousd_isinstanceproxy(bolt));
+            ASSERT(nanousd_attribd(bolt, "size", &ok) == 5.0 && ok);
+            snprintf(path, sizeof(path), "%s/Assembly", paths[j]);
+            ASSERT(nanousd_nreltargets(bolt, "owner") == 1);
+            ASSERT_STR_EQ(nanousd_reltarget(bolt, "owner", 0), path);
+            nanousd_freeprim(bolt);
+        }
+        if (i == 3) break;
+
+        const char* tmp = tmp_path(files[i]);
+        remove(tmp);
+        ASSERT(writers[i](stage, tmp));
+        nanousd_close(stage);
+        stage = nanousd_open(tmp);
+        ASSERT(stage && nanousd_isvalid(stage));
+    }
+    nanousd_close(stage);
+    for (int i = 0; i < 3; ++i) remove(tmp_path(files[i]));
+    TEST_PASS();
+}
+
 static void test_prototype_nav(void) {
     NanousdStage stage = nanousd_open("tests/composition/instancing_root.usda");
     ASSERT(nanousd_isvalid(stage));
@@ -8212,6 +8267,7 @@ int main(int argc, char** argv) {
     printf("\n--- Instancing ---\n");
     test_isinstance();
     test_prototype_nav();
+    test_shared_geometry_roundtrip();
     test_semantic_traversal_and_composition_queries();
     test_nested_ref_instancing_shares_prototype();
     test_repeated_instanceable_reference_children();
