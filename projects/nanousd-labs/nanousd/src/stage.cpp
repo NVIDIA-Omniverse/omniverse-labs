@@ -2936,9 +2936,13 @@ struct InstancingKey {
     struct Entry {
         std::string layerPath;   // layer source file path (stable across duplicate loads)
         Path        sourcePath;  // pool-interned prim path; pointer-compare equality
+        ArcType     arcType;
+        Retiming    retiming;
 
         bool operator==(const Entry& o) const {
-            return layerPath == o.layerPath && sourcePath == o.sourcePath;
+            return layerPath == o.layerPath && sourcePath == o.sourcePath &&
+                   arcType == o.arcType && retiming.offset == o.retiming.offset &&
+                   retiming.scale == o.retiming.scale;
         }
     };
 
@@ -2955,6 +2959,9 @@ struct InstancingKey {
             for (const auto& e : k.entries) {
                 h ^= std::hash<std::string>()(e.layerPath) + 0x9e3779b9 + (h << 6) + (h >> 2);
                 h ^= Path::Hash{}(e.sourcePath) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= std::hash<ArcType>{}(e.arcType) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= std::hash<double>{}(e.retiming.offset) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= std::hash<double>{}(e.retiming.scale) + 0x9e3779b9 + (h << 6) + (h >> 2);
             }
             return h;
         }
@@ -3013,7 +3020,7 @@ InstancingKey MakeInstancingKey(const PrimIndex* primIndex, const Path& primPath
         Path sourcePath = entry.pathMapping->isIdentity ? primPath :
             OpinionSourcePrimPath(entry, primPath);
         const std::string& layerPath = graph.layerPaths[entry.layerIndex];
-        key.entries.push_back({layerPath, sourcePath});
+        key.entries.push_back({layerPath, sourcePath, entry.arcType, entry.retiming});
         key.empty = false;
     }
     return key;
@@ -3258,12 +3265,18 @@ bool UsdPrim::IsCollectionMember(const Token& instanceName,
     return std::find(members.begin(), members.end(), path) != members.end();
 }
 
-bool Stage::IsInPrototypeNamespace(const Path& path) const {
-    if (path.IsEmpty()) return false;
-    for (const auto& protoRoot : prototypeRoots_) {
-        if (IsAncestorOrEqual(protoRoot, path)) return true;
+static Path RootPrimPath(const Path& path) {
+    Path root = path.GetPrimPath();
+    while (!root.IsEmpty() && !root.IsAbsoluteRoot()) {
+        Path parent = root.GetParentPath();
+        if (parent.IsAbsoluteRoot()) return root;
+        root = parent;
     }
-    return false;
+    return {};
+}
+
+bool Stage::IsInPrototypeNamespace(const Path& path) const {
+    return !prototypeRoots_.empty() && prototypeRoots_.count(RootPrimPath(path)) != 0;
 }
 
 bool Stage::PopulationMaskIncludes(const Path& path) const {
@@ -3391,13 +3404,6 @@ void Stage::BuildPrototypeSubtreeImpl(const Path& protoPath,
         Path instanceChildPath = instancePath.AppendChild(childName);
         Path protoChildPath = protoPath.AppendChild(childName);
 
-        const PrimIndex* childIdx = graph_.GetPrimIndex(instanceChildPath);
-        if (!childIdx || childIdx->entries.empty()) continue;
-
-        if (!BuildFilteredPrimIndex(graph_, childIdx,
-                                     origInstancePath, origProtoPath, protoChildPath))
-            continue;
-
         BuildPrototypeSubtreeImpl(protoChildPath, instanceChildPath,
                                    origInstancePath, origProtoPath);
     }
@@ -3443,7 +3449,7 @@ void Stage::Populate() {
         !hasLayerStackRelocates;
 
     // Build a depth-first traversal of populated prims
-    auto traverse = [&](auto&& self, const Path& parentPath) -> void {
+    auto traverse = [&](auto&& self, const Path& parentPath, bool inPrototype) -> void {
         // O(1) lookup of direct child prim names from the composed index
         auto tChild0 = timing ? now() : std::chrono::steady_clock::time_point{};
         auto indexedChildren = graph_.GetComposedChildren(parentPath);
@@ -3495,7 +3501,7 @@ void Stage::Populate() {
                 populatedPrims_.push_back({childPath, nullptr, 0, Path()});
                 if (timing) addNs(ns_push, tPush0, now());
                 if (!useIndexedChildHasChildren || indexedChildHasChildren[childI])
-                    self(self, childPath);
+                    self(self, childPath, inPrototype);
                 continue;
             }
 
@@ -3553,6 +3559,14 @@ void Stage::Populate() {
             if (!IsActiveValueEnabled(activeVal)) continue;
 
             // Instanceable (spec Section 11.3): default false.
+            // Nested instances participate in prototype navigation only.
+            auto recordPrim = [&] {
+                if (!inPrototype) {
+                    populatedPrims_.push_back(
+                        {childPath, childIdx, strongestLayerIndex, strongestSourcePath});
+                }
+            };
+
             bool instanceable = false;
             if (instVal) {
                 if (auto* b = instVal->Get<bool>()) instanceable = *b;
@@ -3567,20 +3581,12 @@ void Stage::Populate() {
                 if (!representative.IsEmpty()) {
                     auto protoIt = instanceToPrototype_.find(representative);
                     if (protoIt != instanceToPrototype_.end()) {
-                        // Copy out before the [] inserts below — those may grow
-                        // instanceToPrototype_ and invalidate `protoIt` under
-                        // any flat hash map (incl. ankerl::unordered_dense's
-                        // non-segmented variants if we ever switch). Cheap
-                        // pointer-handle copy; safer pattern with flat maps.
-                        Path protoPath = protoIt->second;
                         if (timing) {
                             protosReused++;
                             representativeReused++;
                             addNs(ns_rep_lookup, tRep0, now());
                         }
-                        populatedPrims_.push_back(
-                            {childPath, childIdx, strongestLayerIndex,
-                             strongestSourcePath});
+                        recordPrim();
                         if (timing) addNs(ns_instancing, tInst0, now());
                         continue;
                     }
@@ -3619,9 +3625,7 @@ void Stage::Populate() {
                     }
 
                     // Add instance to populated prims but do NOT recurse into children
-                    populatedPrims_.push_back(
-                        {childPath, childIdx, strongestLayerIndex,
-                         strongestSourcePath});
+                    recordPrim();
                     if (timing) addNs(ns_instancing, tInst0, now());
                     continue;
                 }
@@ -3629,15 +3633,20 @@ void Stage::Populate() {
             if (timing) addNs(ns_instancing, tInst0, now());
 
             auto tPush0 = timing ? now() : std::chrono::steady_clock::time_point{};
-            populatedPrims_.push_back(
-                {childPath, childIdx, strongestLayerIndex, strongestSourcePath});
+            recordPrim();
             if (timing) addNs(ns_push, tPush0, now());
             if (!useIndexedChildHasChildren || indexedChildHasChildren[childI])
-                self(self, childPath);
+                self(self, childPath, inPrototype);
         }
     };
 
-    traverse(traverse, Path::AbsoluteRoot());
+    traverse(traverse, Path::AbsoluteRoot(), false);
+    // Walking a prototype may discover further instances. Copy its path
+    // because registering a nested prototype can grow prototypePaths_.
+    for (size_t i = 0; i < prototypePaths_.size(); ++i) {
+        const Path path = prototypePaths_[i];
+        traverse(traverse, path, true);
+    }
     populateDirty_ = false;
 
     if (timing) {
@@ -3703,6 +3712,13 @@ void Stage::EnsurePrototypeInstanceIndex() const {
             if (protoPath.IsEmpty()) continue;
             prototypeToInstances_[protoPath].push_back(record.path);
         }
+        std::vector<Path> nested;
+        for (const auto& [path, prototype] : instanceToPrototype_) {
+            if (IsInPrototypeNamespace(path)) nested.push_back(path);
+        }
+        std::sort(nested.begin(), nested.end());
+        for (const auto& path : nested)
+            prototypeToInstances_[GetPrototypePath(path)].push_back(path);
     }
     prototypeToInstancesDirty_ = false;
 }
@@ -3962,7 +3978,7 @@ static std::optional<Value> ResolveFlattenDefaultValue(
 static void CollectPrototypeChildren(const UsdPrim& parent, std::vector<UsdPrim>& prims) {
     for (const auto& child : parent.GetChildren()) {
         prims.push_back(child);
-        CollectPrototypeChildren(child, prims);
+        if (!child.IsInstance()) CollectPrototypeChildren(child, prims);
     }
 }
 
@@ -3970,9 +3986,7 @@ static void CollectPrototypeChildren(const UsdPrim& parent, std::vector<UsdPrim>
 // A connection may name a property on a prim in the same subtree.
 static Path FlattenedPath(const Path& path, const PathMap<Path>& roots) {
     if (roots.empty()) return path;
-    Path root = path.GetPrimPath();
-    if (root.IsEmpty() || root.IsAbsoluteRoot()) return path;
-    while (!root.GetParentPath().IsAbsoluteRoot()) root = root.GetParentPath();
+    const Path root = RootPrimPath(path);
     auto it = roots.find(root);
     if (it == roots.end()) return path;
     Path prim = RemapRoot(path.GetPrimPath(), root, it->second);

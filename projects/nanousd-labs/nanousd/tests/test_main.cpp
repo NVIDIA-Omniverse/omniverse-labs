@@ -10130,6 +10130,71 @@ void TestLocalOpinionFiltering() {
     std::cout << "  Local opinion filtering on prototype: OK\n";
 }
 
+void TestNestedInstanceRoundTrip() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+over "Shape" {
+    def Cube "Body" {
+        double size = 7.5
+    }
+}
+over "Cluster" {
+    def "First" (
+        instanceable = true
+        references = </Shape>
+    ) {}
+    def "Second" (
+        instanceable = true
+        references = </Shape>
+    ) {}
+    def "Payload" (
+        instanceable = true
+        payload = </Shape>
+    ) {}
+}
+def "Left" (
+    instanceable = true
+    references = </Cluster>
+) {}
+def "Right" (
+    instanceable = true
+    references = </Cluster>
+) {}
+)");
+    assert(parsed.success);
+
+    auto check = [](const Layer& layer) {
+        auto composed = Compose(layer, "");
+        assert(composed.success);
+        auto stage = Stage::CreateFromComposedLayer(std::move(composed.graph));
+        assert(stage.Traverse().size() == 2);
+        assert(stage.GetPrototypePaths().size() == 3);
+        auto left = stage.GetPrimAtPath(Path::Parse("/Left"));
+        auto right = stage.GetPrimAtPath(Path::Parse("/Right"));
+        assert(left.IsInstance() && right.IsInstance());
+        auto cluster = left.GetPrototype();
+        assert(cluster.GetPath() == right.GetPrototype().GetPath());
+        auto a = cluster.GetChild(Token("First"));
+        auto b = cluster.GetChild(Token("Second"));
+        auto p = cluster.GetChild(Token("Payload"));
+        assert(a.IsInstance() && b.IsInstance() && p.IsInstance());
+        assert(a.GetPrototype().GetPath() == b.GetPrototype().GetPath());
+        assert(a.GetPrototype().GetPath() != p.GetPrototype().GetPath());
+        assert(a.GetPrototype().GetInstances().size() == 2);
+        for (const auto& instance : {a, b, p}) {
+            auto body = instance.GetPrototype().GetChild(Token("Body"));
+            assert(body.IsValid());
+            const auto* size = body.GetAttribute("size").GetDefault();
+            assert(size && size->Get<Double>() && *size->Get<Double>() == 7.5);
+        }
+        return FlattenStage(stage);
+    };
+    auto bytes = WriteUsdc(check(parsed.layer));
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    check(read.layer);
+    std::cout << "  Nested instances and separate payload prototypes: OK\n";
+}
+
 void TestPrototypeNavigation() {
     auto stage = Stage::Open("tests/composition/instancing_root.usda");
     assert(stage.IsValid());
@@ -11646,6 +11711,7 @@ int main() {
     TestInstanceChildren();
     TestPrototypeHidden();
     TestLocalOpinionFiltering();
+    TestNestedInstanceRoundTrip();
     TestPrototypeNavigation();
     TestRepeatedInstanceableRefsUseRepresentativeExpansion();
     TestInactiveRepresentedInstanceIsPruned();

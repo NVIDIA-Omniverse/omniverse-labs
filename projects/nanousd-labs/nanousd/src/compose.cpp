@@ -1837,15 +1837,18 @@ void BuildPrimIndicesWithRetiming(CompositionGraph& graph) {
 struct ConsumedArcs {
     struct Key {
         size_t layerIndex;
-        Path   primPath;   // pool-interned handle; pointer-compare equality
+        Path   primPath;   // source of the authored arc
+        Path   targetPath; // location where the arc was expanded
         bool operator==(const Key& o) const {
-            return layerIndex == o.layerIndex && primPath == o.primPath;
+            return layerIndex == o.layerIndex && primPath == o.primPath &&
+                   targetPath == o.targetPath;
         }
     };
     struct KeyHash {
         size_t operator()(const Key& k) const noexcept {
             size_t h = std::hash<size_t>{}(k.layerIndex);
             h ^= Path::Hash{}(k.primPath) + 0x9e3779b9 + (h << 6) + (h >> 2);
+            h ^= Path::Hash{}(k.targetPath) + 0x9e3779b9 + (h << 6) + (h >> 2);
             return h;
         }
     };
@@ -1896,12 +1899,6 @@ inline CollectedListOpArcs CollectListOpArcs(
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (sourcePath.IsEmpty()) continue;
 
-        // Skip arcs already consumed in a previous pass. Belt-and-suspenders
-        // with the startIdx skip: startIdx avoids re-scanning old entries,
-        // and ConsumedArcs catches the (rare) case where the same (layer,
-        // source) pair appears in both an old and a new entry.
-        if (alreadyConsumed.count({entry.layerIndex, sourcePath})) continue;
-
         const auto* spec = layer.GetSpec(sourcePath);
         if (!spec || !SpecCanCarryArcs(*spec)) continue;
 
@@ -1909,6 +1906,18 @@ inline CollectedListOpArcs CollectListOpArcs(
         if (!field) continue;
         auto* listOp = field->Get<ListOp<Reference>>();
         if (!listOp) continue;
+
+        // Expand the same source independently at distinct destinations.
+        // Re-entering it below its own expansion would form a cycle.
+        bool consumed = false;
+        for (Path target = primPath; !target.IsEmpty() && !target.IsAbsoluteRoot();
+             target = target.GetParentPath()) {
+            if (alreadyConsumed.count({entry.layerIndex, sourcePath, target})) {
+                consumed = true;
+                break;
+            }
+        }
+        if (consumed) continue;
 
         if (!out.found) {
             out.anchorLayer = graph.layerPaths[entry.layerIndex];
@@ -1957,7 +1966,7 @@ inline std::vector<CollectedListOpPathArcs> CollectListOpPathArcGroups(
         const Layer& layer = graph.GetLayer(entry.layerIndex);
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (sourcePath.IsEmpty()) continue;
-        if (alreadyConsumed.count({entry.layerIndex, sourcePath})) continue;
+        if (alreadyConsumed.count({entry.layerIndex, sourcePath, primPath})) continue;
 
         const auto* spec = layer.GetSpec(sourcePath);
         if (!spec || !SpecCanCarryArcs(*spec)) continue;
@@ -2676,7 +2685,7 @@ bool ResolvePrimReferences(CompositionGraph& graph,
         const auto& entry = idx->entries[ei];
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (!sourcePath.IsEmpty())
-            consumed.references.insert({entry.layerIndex, sourcePath});
+            consumed.references.insert({entry.layerIndex, sourcePath, primPath});
     }
 
     bool addedLayers = false;
@@ -2946,7 +2955,7 @@ bool ResolvePrimPayloads(CompositionGraph& graph,
         const auto& entry = idx->entries[ei];
         Path sourcePath = OpinionSourcePath(entry, primPath);
         if (!sourcePath.IsEmpty())
-            consumed.payloads.insert({entry.layerIndex, sourcePath});
+            consumed.payloads.insert({entry.layerIndex, sourcePath, primPath});
     }
 
     bool addedLayers = false;
