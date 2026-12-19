@@ -1473,6 +1473,18 @@ static void test_foundational_type_names(void) {
     ASSERT(nanousd_attribarraylen(root, "matrices3") == 1);
     ASSERT(nanousd_attribarraylen(root, "points") == 2);
 
+    /* Length counts elements. Flat reads count scalar components. */
+    float f[4];
+    double d[4];
+    ASSERT(nanousd_attribarrayf(root, "h2s", f, 4) == 2);
+    ASSERT(f[0] == 0.5f && f[1] == 1.0f);
+    ASSERT(nanousd_attribarrayf(root, "qaths", f, 4) == 4);
+    ASSERT(f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 1);
+    ASSERT(nanousd_attribarrayd(root, "matrices2", d, 4) == 4);
+    ASSERT(d[0] == 1 && d[1] == 0 && d[2] == 0 && d[3] == 1);
+    ASSERT(nanousd_attribarrayd(root, "timecodes", d, 4) == 3);
+    ASSERT(d[0] == 1 && d[1] == 12.5 && d[2] == 24);
+
     nanousd_freeprim(root);
     nanousd_close(stage);
     TEST_PASS();
@@ -8082,6 +8094,11 @@ static void test_asset_resolve_uri_passthrough(void) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    if (argc == 2 && strcmp(argv[1], "--read-arrays") == 0) {
+        test_foundational_type_names();
+        test_array_time_samples();
+        return g_tests_failed > 0 ? 1 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--read-instances") == 0) {
         test_shared_geometry(0);
         return g_tests_failed > 0 ? 1 : 0;

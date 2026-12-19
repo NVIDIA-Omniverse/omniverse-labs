@@ -16,7 +16,11 @@
 #include <pxr/usd/usd/variantSets.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/sdf/listOp.h>
+#include <pxr/usd/sdf/timeCode.h>
 #include <pxr/usd/sdf/types.h>
+#include <pxr/base/gf/vec2h.h>
+#include <pxr/base/gf/vec3h.h>
+#include <pxr/base/gf/vec4h.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
@@ -26,6 +30,7 @@
 #include <pxr/base/gf/vec2i.h>
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/gf/vec4i.h>
+#include <pxr/base/gf/matrix2d.h>
 #include <pxr/base/gf/matrix3d.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/quatd.h>
@@ -50,6 +55,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -529,32 +535,88 @@ static int be_attribarraylen(NanousdPrim prim, const char* name) {
     return static_cast<int>(n);
 }
 
-static int be_attribarrayf(NanousdPrim prim, const char* name, float* out, int maxlen) {
+// Default and sampled arrays share the same flat component ABI. Read
+// components explicitly, without assuming a particular Gf memory layout.
+template <typename Element, typename Out, typename Component>
+static int CopyComponents(const VtValue& value, Out* out, int maxlen,
+                          int width, Component component) {
+    const auto& array = value.UncheckedGet<VtArray<Element>>();
+    int n = 0;
+    for (const auto& item : array) {
+        for (int i = 0; i < width; ++i) {
+            if (n == maxlen) return n;
+            out[n++] = static_cast<Out>(component(item, i));
+        }
+    }
+    return n;
+}
+
+template <typename T>
+static int ReadNumericArray(NanousdPrim_s* prim, const char* name, UsdTimeCode time,
+                            T* out, int maxlen) {
     auto attr = FindAttr(prim, name);
     if (!attr.IsValid() || !out || maxlen <= 0) return -1;
     VtValue val;
-    if (!attr.Get(&val, UsdTimeCode::Default())) return -1;
-    if (val.IsHolding<VtArray<float>>()) {
-        const auto& arr = val.UncheckedGet<VtArray<float>>();
-        int n = std::min(maxlen, static_cast<int>(arr.size()));
-        for (int i = 0; i < n; ++i) out[i] = arr[i];
-        return n;
+    if (!attr.Get(&val, time)) return time.IsDefault() ? -1 : 0;
+    auto scalar = [](const auto& v, int) { return v; };
+    if constexpr (std::is_same_v<T, int>) {
+        if (val.IsHolding<VtArray<int>>()) return CopyComponents<int>(val, out, maxlen, 1, scalar);
+    } else {
+        if (val.IsHolding<VtArray<float>>()) return CopyComponents<float>(val, out, maxlen, 1, scalar);
+        if (val.IsHolding<VtArray<double>>()) return CopyComponents<double>(val, out, maxlen, 1, scalar);
+        if (val.IsHolding<VtArray<GfHalf>>()) return CopyComponents<GfHalf>(val, out, maxlen, 1, scalar);
+        if (val.IsHolding<VtArray<SdfTimeCode>>()) {
+            return CopyComponents<SdfTimeCode>(val, out, maxlen, 1,
+                [](SdfTimeCode v, int) { return v.GetValue(); });
+        }
+        auto vec = [](const auto& v, int i) { return v[i]; };
+        auto quat = [](const auto& q, int i) {
+            return i == 3 ? q.GetReal() : q.GetImaginary()[i];
+        };
+        if constexpr (std::is_same_v<T, float>) {
+            if (val.IsHolding<VtArray<GfVec2h>>())
+                return CopyComponents<GfVec2h>(val, out, maxlen, 2, vec);
+            if (val.IsHolding<VtArray<GfVec3h>>())
+                return CopyComponents<GfVec3h>(val, out, maxlen, 3, vec);
+            if (val.IsHolding<VtArray<GfVec4h>>())
+                return CopyComponents<GfVec4h>(val, out, maxlen, 4, vec);
+            if (val.IsHolding<VtArray<GfQuath>>())
+                return CopyComponents<GfQuath>(val, out, maxlen, 4, quat);
+            if (val.IsHolding<VtArray<GfVec2f>>())
+                return CopyComponents<GfVec2f>(val, out, maxlen, 2, vec);
+            if (val.IsHolding<VtArray<GfVec3f>>())
+                return CopyComponents<GfVec3f>(val, out, maxlen, 3, vec);
+            if (val.IsHolding<VtArray<GfVec4f>>())
+                return CopyComponents<GfVec4f>(val, out, maxlen, 4, vec);
+            if (val.IsHolding<VtArray<GfQuatf>>())
+                return CopyComponents<GfQuatf>(val, out, maxlen, 4, quat);
+        } else {
+            if (val.IsHolding<VtArray<GfVec2d>>())
+                return CopyComponents<GfVec2d>(val, out, maxlen, 2, vec);
+            if (val.IsHolding<VtArray<GfVec3d>>())
+                return CopyComponents<GfVec3d>(val, out, maxlen, 3, vec);
+            if (val.IsHolding<VtArray<GfVec4d>>())
+                return CopyComponents<GfVec4d>(val, out, maxlen, 4, vec);
+            if (val.IsHolding<VtArray<GfQuatd>>())
+                return CopyComponents<GfQuatd>(val, out, maxlen, 4, quat);
+            auto matrix = [](const auto& m, int i) { return m.GetArray()[i]; };
+            if (val.IsHolding<VtArray<GfMatrix2d>>())
+                return CopyComponents<GfMatrix2d>(val, out, maxlen, 4, matrix);
+            if (val.IsHolding<VtArray<GfMatrix3d>>())
+                return CopyComponents<GfMatrix3d>(val, out, maxlen, 9, matrix);
+            if (val.IsHolding<VtArray<GfMatrix4d>>())
+                return CopyComponents<GfMatrix4d>(val, out, maxlen, 16, matrix);
+        }
     }
     return -1;
 }
 
+static int be_attribarrayf(NanousdPrim prim, const char* name, float* out, int maxlen) {
+    return ReadNumericArray(prim, name, UsdTimeCode::Default(), out, maxlen);
+}
+
 static int be_attribarrayi(NanousdPrim prim, const char* name, int* out, int maxlen) {
-    auto attr = FindAttr(prim, name);
-    if (!attr.IsValid() || !out || maxlen <= 0) return -1;
-    VtValue val;
-    if (!attr.Get(&val, UsdTimeCode::Default())) return -1;
-    if (val.IsHolding<VtArray<int>>()) {
-        const auto& arr = val.UncheckedGet<VtArray<int>>();
-        int n = std::min(maxlen, static_cast<int>(arr.size()));
-        for (int i = 0; i < n; ++i) out[i] = arr[i];
-        return n;
-    }
-    return -1;
+    return ReadNumericArray(prim, name, UsdTimeCode::Default(), out, maxlen);
 }
 
 static int be_hassamples(NanousdPrim prim, const char* name) {
@@ -749,17 +811,7 @@ static int be_attribb(NanousdPrim prim, const char* name, int* ok) {
 // ============================================================
 
 static int be_attribarrayd(NanousdPrim prim, const char* name, double* out, int maxlen) {
-    auto attr = FindAttr(prim, name);
-    if (!attr.IsValid() || !out || maxlen <= 0) return -1;
-    VtValue val;
-    if (!attr.Get(&val, UsdTimeCode::Default())) return -1;
-    if (val.IsHolding<VtArray<double>>()) {
-        const auto& arr = val.UncheckedGet<VtArray<double>>();
-        int n = std::min(maxlen, static_cast<int>(arr.size()));
-        for (int i = 0; i < n; ++i) out[i] = arr[i];
-        return n;
-    }
-    return -1;
+    return ReadNumericArray(prim, name, UsdTimeCode::Default(), out, maxlen);
 }
 
 // ============================================================
@@ -1672,29 +1724,16 @@ static int be_samplev2f(NanousdPrim prim, const char* name, double time, float o
     return ReadSampleVecAttr<GfVec2f, 2>(prim, name, time, out);
 }
 
-template <typename T>
-static int ReadSampleArray(NanousdPrim_s* prim, const char* name, double time, T* out, int maxlen) {
-    auto attr = FindAttr(prim, name);
-    if (!attr.IsValid() || !out || maxlen <= 0) return -1;
-    VtValue val;
-    if (!attr.Get(&val, UsdTimeCode(time))) return 0;
-    if (!val.IsHolding<VtArray<T>>()) return -1;
-    const auto& arr = val.UncheckedGet<VtArray<T>>();
-    int n = std::min(maxlen, static_cast<int>(arr.size()));
-    for (int i = 0; i < n; ++i) out[i] = arr[i];
-    return n;
-}
-
 static int be_samplearrayf(NanousdPrim prim, const char* name, double time, float* out, int maxlen) {
-    return ReadSampleArray(prim, name, time, out, maxlen);
+    return ReadNumericArray(prim, name, UsdTimeCode(time), out, maxlen);
 }
 
 static int be_samplearrayd(NanousdPrim prim, const char* name, double time, double* out, int maxlen) {
-    return ReadSampleArray(prim, name, time, out, maxlen);
+    return ReadNumericArray(prim, name, UsdTimeCode(time), out, maxlen);
 }
 
 static int be_samplearrayi(NanousdPrim prim, const char* name, double time, int* out, int maxlen) {
-    return ReadSampleArray(prim, name, time, out, maxlen);
+    return ReadNumericArray(prim, name, UsdTimeCode(time), out, maxlen);
 }
 
 // ============================================================
