@@ -2357,6 +2357,13 @@ public:
             spec.SetField(FieldNames::defaultValue, std::move(val));
             return;
         }
+        // The crate calls the property index "properties". Keep nanoUSD's
+        // field name in memory, including when reading older nanoUSD files.
+        static const Token kUsdcProperties("properties");
+        if (fieldTok == kUsdcProperties) {
+            spec.SetField(FieldNames::propertyChildren, std::move(val));
+            return;
+        }
         static const Token kUsdcRelocates("relocates");
         if (specType == SpecType::Layer && fieldTok == kUsdcRelocates) {
             spec.SetField(FieldNames::layerRelocates, std::move(val));
@@ -2493,9 +2500,11 @@ Value UsdcReaderState::DecodeField(uint32_t fieldsetIdx,
         fieldName == FieldNames::defaultValue
             ? kUsdcDefault.GetString() : fieldName.GetString();
     static const Token kUsdcRelocates("relocates");
+    static const Token kUsdcProperties("properties");
     const std::string& alternateName =
-        fieldName == FieldNames::layerRelocates
-            ? kUsdcRelocates.GetString() : wantedName;
+        fieldName == FieldNames::layerRelocates ? kUsdcRelocates.GetString() :
+        fieldName == FieldNames::propertyChildren ? kUsdcProperties.GetString() :
+        wantedName;
 
     for (size_t fi = fieldsetIdx; fi < flatFieldSetIndices.size(); ++fi) {
         uint32_t fieldIdx = flatFieldSetIndices[fi];

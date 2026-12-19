@@ -806,6 +806,8 @@ private:
                 spec.SetEndTimeCode(ParseNumber());
             } else if (key == "defaultPrim" && isLayer) {
                 spec.SetDefaultPrim(Token(ParseQuotedString()));
+            } else if (key == "upAxis" && isLayer) {
+                spec.SetField(Token(key), Value(Token(ParseQuotedString())));
             } else if (key == "customLayerData" && isLayer) {
                 spec.SetField(FieldNames::customLayerData, Value(ParseDictionary()));
             } else if (key == "fallbackPrimTypes" && isLayer) {

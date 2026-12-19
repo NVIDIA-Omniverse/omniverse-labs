@@ -695,7 +695,7 @@ private:
         }
         if (!propChildNames.empty()) {
             fieldIndices.push_back(
-                CollectSyntheticTokenVectorField("propertyChildren", propChildNames));
+                CollectSyntheticTokenVectorField("properties", propChildNames));
         }
 
         // Iterate authored fields, but skip any authored primChildren /
@@ -706,9 +706,10 @@ private:
         // accept the synthesised one but spec semantics say a fieldset must
         // not have duplicate field names.
         static const Token kPrimChildren("primChildren");
-        static const Token kPropChildren("propertyChildren");
+        static const Token kProperties("properties");
         for (const auto& [name, val] : spec.GetFields()) {
-            if (name == kPrimChildren || name == kPropChildren) continue;
+            if (name == kPrimChildren || name == kProperties ||
+                name == FieldNames::propertyChildren) continue;
             std::string nameStr(name);
             if (diag) std::fprintf(stderr, "  field='%s'\n", nameStr.c_str());
             // Some fields need special mapping back from the in-memory repr
@@ -748,7 +749,13 @@ private:
         if (fieldName == FieldNames::spline.GetString()) {
             splineDataType = SplineDataTypeFromSpec(spec);
         }
-        uint64_t valRep = EncodeValueRep(fieldName, val, splineDataType);
+        // A generic string setter or an older layer can supply a string.
+        // The stage up axis is a token in a crate.
+        const auto* axis = spec.GetType() == SpecType::Layer && fieldName == "upAxis"
+            ? val.Get<String>() : nullptr;
+        uint64_t valRep = axis
+            ? MakeInlinedRep(CrateTypeId::Token, tokens_.AddOrGet(*axis))
+            : EncodeValueRep(fieldName, val, splineDataType);
         FieldEntry fe{tokIdx, valRep};
         uint32_t idx = static_cast<uint32_t>(fields_.fields.size());
         fields_.fields.push_back(fe);

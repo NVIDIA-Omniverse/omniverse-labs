@@ -4363,6 +4363,13 @@ def Xform "Root" {}
         assert(GetMetersPerUnit(stage) == 1.0);
         assert(HasUpAxis(stage));
         assert(GetUpAxis(stage) == "Z");
+
+        auto crate = WriteUsdc(FlattenStage(stage));
+        auto read = ParseUsdc(crate.data(), crate.size());
+        assert(read.success);
+        const auto* axis = read.layer.GetLayerSpec().GetField(GeomTokens::upAxis);
+        assert(axis && axis->Get<Token>() && *axis->Get<Token>() == "Z");
+        assert(GetUpAxis(read.layer) == "Z");
     }
 
     // Test 2: metersPerUnit not authored — fallback to 0.01 (centimeters)
@@ -4408,6 +4415,12 @@ def Xform "Root" {}
 
         SetUpAxis(layer, Token("Z"));
         assert(HasUpAxis(layer));
+        assert(GetUpAxis(layer) == "Z");
+        const auto* axis = layer.GetLayerSpec().GetField(GeomTokens::upAxis);
+        assert(axis && axis->Get<Token>());
+
+        // Accept files written with the old string representation.
+        layer.GetLayerSpec().SetField(GeomTokens::upAxis, Value(String("Z")));
         assert(GetUpAxis(layer) == "Z");
     }
 
@@ -9694,8 +9707,8 @@ void TestWriteUsdcUpAxisToken() {
     std::cout << "OK\n";
 }
 
-// pxr's USDC reader populates the prim hierarchy from `primChildren` /
-// `propertyChildren` fields (TokenVector, spec §16.3.10.27 + §16.3.8.4.6).
+// USDC stores the prim and property indices under `primChildren` /
+// `properties` fields (TokenVector, spec §16.3.10.27 + §16.3.8.4.6).
 // Without those fields it reports zero prims even though TOKENS / PATHS /
 // SPECS are all valid. nanousd's own reader rebuilds the indices from the
 // PATHS jump-tree, so round-trip works either way — but the writer must
@@ -9749,6 +9762,7 @@ void TestWriteUsdcPrimChildrenSynthesis() {
     auto* props = propsField->Get<std::vector<std::string>>();
     assert(props && props->size() == 1);
     assert((*props)[0] == "radius");
+    assert(WriteUsda(L).find("properties =") == std::string::npos);
 
     // /World/Cube has no properties, so no propertyChildren field should be
     // synthesised (pxr tolerates absence).
