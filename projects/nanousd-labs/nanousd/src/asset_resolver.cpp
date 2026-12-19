@@ -15,17 +15,6 @@
 namespace nanousd {
 namespace {
 
-std::string ToLowerAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
-
-bool IsLocalhostAuthority(const std::optional<std::string>& authority) {
-    if (!authority || authority->empty()) return true;
-    return ToLowerAscii(*authority) == "localhost";
-}
-
 bool IsWindowsDriveAbsolutePath(std::string_view path) {
     return path.size() >= 3 && detail::HasWindowsDrivePrefix(path) &&
            (path[2] == '/' || path[2] == '\\');
@@ -87,45 +76,6 @@ std::string ResolveWindowsRelativePath(std::string_view anchorLayerPath,
     return detail::RemoveUriDotSegments(joined);
 }
 
-int FromHex(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
-
-std::string PercentDecode(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '%' && i + 2 < text.size()) {
-            int hi = FromHex(text[i + 1]);
-            int lo = FromHex(text[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(text[i]);
-    }
-    return out;
-}
-
-std::optional<std::string> TryLocalFileUriPath(const detail::UriReference& uri) {
-    if (!uri.scheme || ToLowerAscii(*uri.scheme) != "file") return std::nullopt;
-    if (uri.query || uri.fragment) return std::nullopt;
-    if (!IsLocalhostAuthority(uri.authority)) return std::nullopt;
-
-    std::string path = PercentDecode(uri.path);
-    if (path.size() >= 3 && path[0] == '/' &&
-            std::isalpha(static_cast<unsigned char>(path[1])) &&
-            path[2] == ':') {
-        path.erase(path.begin());
-    }
-    return path;
-}
-
 std::optional<std::filesystem::path> TryLocalFilesystemLayerPath(
         const std::string& anchorLayerPath) {
     namespace fs = std::filesystem;
@@ -136,7 +86,7 @@ std::optional<std::filesystem::path> TryLocalFilesystemLayerPath(
 
     detail::UriParseResult anchorUri = detail::ParseUriReference(anchorLayerPath);
     if (anchorUri.success && anchorUri.uri.scheme) {
-        if (auto filePath = TryLocalFileUriPath(anchorUri.uri)) {
+        if (auto filePath = detail::TryLocalFileUriPath(anchorUri.uri)) {
             return fs::path(*filePath);
         }
         return std::nullopt;
@@ -148,7 +98,7 @@ std::optional<std::filesystem::path> TryLocalFilesystemLayerPath(
 }
 
 std::string ResolvedUriLocation(const detail::UriReference& uri) {
-    if (auto filePath = TryLocalFileUriPath(uri)) return *filePath;
+    if (auto filePath = detail::TryLocalFileUriPath(uri)) return *filePath;
     return detail::FormatUriReference(uri);
 }
 

@@ -50,6 +50,10 @@ NANOUSD_DETAIL_API bool HasUriSchemePrefix(std::string_view text);
 // delegated to schemes/protocols rather than normalized here.
 NANOUSD_DETAIL_API UriParseResult ParseUriReference(std::string_view text);
 
+// Use the same conversion when resolving an asset and opening its resource.
+std::string DecodeFileUriPath(std::string_view path);
+std::optional<std::string> TryLocalFileUriPath(const UriReference& uri);
+
 // Recompose parsed components without additional normalization or escaping.
 NANOUSD_DETAIL_API std::string FormatUriReference(const UriReference& uri);
 

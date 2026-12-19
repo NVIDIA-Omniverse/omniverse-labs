@@ -198,6 +198,13 @@ void TestDefaultResolveAssetIdentifiers() {
            "/tmp/nanousd/model.usda");
     assert(DefaultResolve("", "file://localhost/tmp/nanousd/model.usda") ==
            "/tmp/nanousd/model.usda");
+    for (const char* tail : {"%00rest", "%2Fpart", "%2fpart", "%5Cpart", "%5cpart"}) {
+        auto path = std::string("/part name") + tail;
+        auto uri = std::string("file:///part%20name") + tail;
+        assert(DefaultResolve("", uri) == path);
+        auto location = ResolvedLocation::FromResolvedString(uri);
+        assert(location.IsLocalFile() && location.LocalFilePath() == path);
+    }
     assert(DefaultResolve("", "file://files.example.com/share/model.usda") ==
            "file://files.example.com/share/model.usda");
     assert(DefaultResolve("", "file:///C:/project/assets/model.usda") ==
