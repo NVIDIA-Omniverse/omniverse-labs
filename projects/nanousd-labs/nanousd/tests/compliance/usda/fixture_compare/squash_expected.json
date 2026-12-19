@@ -7,7 +7,7 @@
       "defined":true,
       "abstract":false,
       "instanceable":false,
-      "children":["LocalChild","WeakChild","RefChild","PayloadChild"],
+      "children":["PayloadChild","RefChild","WeakChild","LocalChild"],
       "properties":[
         {"kind":"attribute","name":"local","type":"double","default":10},
         {"kind":"relationship","name":"localTarget","targets":["/World/LocalChild"]},
@@ -17,25 +17,14 @@
       ]
     },
     {
-      "path":"/World/LocalChild",
+      "path":"/World/PayloadChild",
       "type":"Scope",
       "defined":true,
       "abstract":false,
       "instanceable":false,
       "children":[],
       "properties":[
-        {"kind":"attribute","name":"label","type":"string","default":"local"}
-      ]
-    },
-    {
-      "path":"/World/WeakChild",
-      "type":"Scope",
-      "defined":true,
-      "abstract":false,
-      "instanceable":false,
-      "children":[],
-      "properties":[
-        {"kind":"attribute","name":"label","type":"string","default":"weak"}
+        {"kind":"attribute","name":"label","type":"string","default":"payload"}
       ]
     },
     {
@@ -50,14 +39,25 @@
       ]
     },
     {
-      "path":"/World/PayloadChild",
+      "path":"/World/WeakChild",
       "type":"Scope",
       "defined":true,
       "abstract":false,
       "instanceable":false,
       "children":[],
       "properties":[
-        {"kind":"attribute","name":"label","type":"string","default":"payload"}
+        {"kind":"attribute","name":"label","type":"string","default":"weak"}
+      ]
+    },
+    {
+      "path":"/World/LocalChild",
+      "type":"Scope",
+      "defined":true,
+      "abstract":false,
+      "instanceable":false,
+      "children":[],
+      "properties":[
+        {"kind":"attribute","name":"label","type":"string","default":"local"}
       ]
     }
   ]

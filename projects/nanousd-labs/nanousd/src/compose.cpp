@@ -708,7 +708,8 @@ void AppendChildIndexPairsFromOpinionSources(
         const Path& targetParent,
         const PrimIndex& primIndex,
         PathMap<std::vector<ChildIndexPair>>& pairsByParent) {
-    for (const auto& entry : primIndex.entries) {
+    for (auto it = primIndex.entries.rbegin(); it != primIndex.entries.rend(); ++it) {
+        const auto& entry = *it;
         Path sourceParent = OpinionSourcePath(entry, targetParent);
         if (sourceParent.IsEmpty()) continue;
 
@@ -770,10 +771,18 @@ void CompositionGraph::BuildChildIndex() {
     PathMap<std::vector<ChildIndexPair>> childPairsByParent;
     childPairsByParent.reserve(primIndices.size() / 4 + 1);
 
+    // The weakest opinion introducing a child establishes its position.
+    // Collect each composed stack before local layers so a stronger over
+    // cannot move a child introduced by a reference or payload.
+    for (const auto& [path, primIndex] : primIndices) {
+        AppendChildIndexPairsFromOpinionSources(
+            *this, path, primIndex, childPairsByParent);
+    }
+
     // Lazy-eligible paths aren't in primIndices yet (they populate on
     // first GetPrimIndex query), so walk the sublayer-stack layers'
     // own child indices to discover them in authored order.
-    for (size_t li = 0; li < arcOriginLayerCount; ++li) {
+    for (size_t li = arcOriginLayerCount; li-- > 0; ) {
         const Layer& layer = *layers[li];
         const size_t stackId = LayerStackIdForLayer(*this, li);
         const bool checkRelocates =
@@ -796,15 +805,6 @@ void CompositionGraph::BuildChildIndex() {
                     childPairs.push_back({names[i], childPath, nullptr});
                 }
             });
-    }
-
-    // Arc-derived children need the source layer's authored sibling order too.
-    // Walk each cached parent's opinion stack in strength order and map ordered
-    // source children into the composed namespace. The prim-index map pass below
-    // remains as a pointer attachment/fallback path, not the ordering source.
-    for (const auto& [path, primIndex] : primIndices) {
-        AppendChildIndexPairsFromOpinionSources(
-            *this, path, primIndex, childPairsByParent);
     }
 
     // Arc-touched paths come from the primIndices cache: eager-built
