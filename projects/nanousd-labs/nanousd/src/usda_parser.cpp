@@ -445,13 +445,9 @@ private:
         }
 
         std::string numStr(text_.substr(start, pos_ - start));
-        try {
-            return std::stod(numStr);
-        } catch (const std::out_of_range&) {
-            // Overflow → ±inf; underflow → 0
-            return (numStr[0] == '-') ? -std::numeric_limits<double>::infinity()
-                                      : std::numeric_limits<double>::infinity();
-        }
+        // The lexer has already validated the literal. strtod returns
+        // representable subnormals even when it also sets ERANGE.
+        return std::strtod(numStr.c_str(), nullptr);
     }
 
     int ParseInt() {
@@ -798,9 +794,9 @@ private:
                 spec.SetTimeCodesPerSecond(ParseNumber());
             } else if (key == "framesPerSecond" && isLayer) {
                 spec.SetFramesPerSecond(ParseNumber());
-            } else if (key == "startTimeCode" && isLayer) {
+            } else if ((key == "startTimeCode" || key == "startFrame") && isLayer) {
                 spec.SetStartTimeCode(ParseNumber());
-            } else if (key == "endTimeCode" && isLayer) {
+            } else if ((key == "endTimeCode" || key == "endFrame") && isLayer) {
                 spec.SetEndTimeCode(ParseNumber());
             } else if (key == "defaultPrim" && isLayer) {
                 spec.SetDefaultPrim(Token(ParseQuotedString()));

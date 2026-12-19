@@ -890,16 +890,15 @@ private:
                 return MakeInlinedRep(CrateTypeId::Asset, ti);
             }
             case TypeId::TimeCode: {
+                // Unlike Double, a scalar timecode has no inline float form.
                 auto* v = val.Get<Double>();
-                if (v) {
-                    float f = static_cast<float>(*v);
-                    if (static_cast<double>(f) == *v) {
-                        uint32_t bits = 0;
-                        std::memcpy(&bits, &f, 4);
-                        return MakeInlinedRep(CrateTypeId::TimeCode, bits);
-                    }
-                }
                 return EncodeOffsetTimeCode(v ? *v : 0.0);
+            }
+            case TypeId::Half2: {
+                // Two binary16 components fit in the 32-bit inline payload.
+                auto* v = val.Get<GfVec2h>();
+                uint32_t bits = v ? (*v)[0].bits | (uint32_t((*v)[1].bits) << 16) : 0;
+                return MakeInlinedRep(CrateTypeId::Half2, bits);
             }
             case TypeId::Dictionary: {
                 auto* v = val.Get<Dictionary>();
@@ -1134,8 +1133,6 @@ private:
     // Write raw scalar data (no header) into valueData_
     void WriteScalarData(TypeId tid, const Value& val) {
         switch (tid) {
-            case TypeId::Half2: if (auto* v = val.Get<GfVec2h>())
-                { valueData_.AppendT(v->data[0].bits); valueData_.AppendT(v->data[1].bits); } break;
             case TypeId::Half3: if (auto* v = val.Get<GfVec3h>())
                 { for (int i=0;i<3;++i) valueData_.AppendT(v->data[i].bits); } break;
             case TypeId::Half4: if (auto* v = val.Get<GfVec4h>())

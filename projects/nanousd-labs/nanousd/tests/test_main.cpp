@@ -7123,6 +7123,9 @@ void TestUsdcVectorValues() {
     assert(result.success);
     const auto& L = result.layer;
 
+    const auto* h2 = GetDefault<GfVec2h>(L, "/VecTypes", "h2");
+    assert(h2 && float((*h2)[0]) == 1 && float((*h2)[1]) == 2);
+
     // Verify all vector property specs exist
     const char* vecProps[] = {
         "h2", "h3", "h4", "f2", "f3", "f4",
@@ -8939,6 +8942,35 @@ def Xform "Root" {
     assert(vd && (*vd)[0] == 7.0 && (*vd)[1] == 8.0 && (*vd)[2] == 9.0);
 
     std::cout << "OK\n";
+}
+
+void TestTypedCrateValues() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Types"
+{
+    half2 data = (-1.5, 2.5)
+    asset file = @./map.png@
+    timecode frame = 101.5
+    double tiny = 4.9406564584124654e-324
+}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    const auto& layer = read.layer;
+    auto* h2 = GetDefault<GfVec2h>(layer, "/Types", "data");
+    assert(h2 && float((*h2)[0]) == -1.5f && float((*h2)[1]) == 2.5f);
+    auto* frame = GetDefault<TimeCode>(layer, "/Types", "frame");
+    assert(frame && *frame == 101.5);
+    auto* tiny = GetDefault<Double>(layer, "/Types", "tiny");
+    assert(tiny && *tiny == std::numeric_limits<double>::denorm_min());
+    auto* file = layer.GetAttributeSpec(Path::Parse("/Types.file"));
+    assert(file);
+    const auto* value = file->GetField(FieldNames::defaultValue);
+    assert(value && value->GetTypeId() == TypeId::Asset);
+    assert(WriteUsda(layer).find("asset file = @./map.png@") != std::string::npos);
+    std::cout << "  Typed crate values: OK\n";
 }
 
 void TestWriteOrderingAndMetadata() {
@@ -11666,6 +11698,7 @@ int main() {
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();
+    TestTypedCrateValues();
     TestWriteOrderingAndMetadata();
     TestUsdcLiteralBlockSizes();
     TestWriteSampledValuesAndDictionaries();

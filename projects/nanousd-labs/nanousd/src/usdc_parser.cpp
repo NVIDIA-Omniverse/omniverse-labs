@@ -1230,7 +1230,7 @@ private:
             case CrateTypeId::Token:
                 return Value(Token(GetToken(lo)));
             case CrateTypeId::Asset:
-                return Value(GetToken(lo));
+                return Value(Value::AssetTag{}, GetToken(lo));
             case CrateTypeId::Specifier: {
                 // Store as specifier enum value
                 switch (lo) {
@@ -1255,8 +1255,12 @@ private:
             }
             case CrateTypeId::PathExpression:
                 return Value(GetToken(lo));  // Same as asset path
-            case CrateTypeId::Half2:
-                return DecodeInlinedVec<Half, 2>(payload);
+            case CrateTypeId::Half2: {
+                GfVec2h v;
+                v[0].bits = static_cast<uint16_t>(lo);
+                v[1].bits = static_cast<uint16_t>(lo >> 16);
+                return Value(v);
+            }
             case CrateTypeId::Half3:
                 return DecodeInlinedVec<Half, 3>(payload);
             case CrateTypeId::Half4:
@@ -1358,7 +1362,7 @@ private:
             case CrateTypeId::TimeCode: return Value(reader_.ReadF64(), nullptr);
             case CrateTypeId::String: return Value(GetString(reader_.ReadU32()));
             case CrateTypeId::Token: return Value(Token(GetToken(reader_.ReadU32())));
-            case CrateTypeId::Asset: return Value(GetString(reader_.ReadU32()));
+            case CrateTypeId::Asset: return Value(Value::AssetTag{}, GetString(reader_.ReadU32()));
 
             // Vec types
             case CrateTypeId::Half2: return ReadVec<Half, 2>();
