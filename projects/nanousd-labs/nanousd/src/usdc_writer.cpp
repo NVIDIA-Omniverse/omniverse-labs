@@ -1498,6 +1498,7 @@ private:
         size_t offset = valueData_.Pos();
 
         uint8_t header = 0;
+        const auto* legacy = listOp.GetLegacyEdits();
         const auto& explicit_ = listOp.GetExplicitItems();
         const auto& prepend   = listOp.GetPrependedItems();
         const auto& append    = listOp.GetAppendedItems();
@@ -1505,6 +1506,8 @@ private:
         if (listOp.IsExplicit()) {
             header |= 0x02;
         } else {
+            if (legacy && !legacy->added.empty()) header |= 0x04;
+            if (legacy && !legacy->ordered.empty()) header |= 0x10;
             if (!prepend.empty()) header |= 0x20;
             if (!append.empty())  header |= 0x40;
             if (!deleted.empty()) header |= 0x08;
@@ -1523,9 +1526,11 @@ private:
         if (listOp.IsExplicit()) {
             writeItems(explicit_);
         } else {
+            if (header & 0x04) writeItems(legacy->added);
             if (!prepend.empty()) writeItems(prepend);
             if (!append.empty())  writeItems(append);
             if (!deleted.empty()) writeItems(deleted);
+            if (header & 0x10) writeItems(legacy->ordered);
         }
 
         return MakeOffsetRep(CrateTypeId::PathListOp, offset);

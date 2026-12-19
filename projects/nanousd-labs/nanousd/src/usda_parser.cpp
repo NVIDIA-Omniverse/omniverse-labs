@@ -3,6 +3,7 @@
 
 #include "nanousd/usda_parser.h"
 #include "nanousd/resource.h"
+#include "nanousd/relative_path.h"
 #include "unicode_identifier.h"
 #include "time_sample_key.h"
 #include "value_role.h"
@@ -664,7 +665,7 @@ private:
 
     // --- Path references (<...>) ---
 
-    Path ParsePathRef() {
+    Path ParsePathRef(const Path& anchor = {}) {
         SkipWhitespaceAndComments();
         Expect('<');
         std::string pathStr;
@@ -672,7 +673,12 @@ private:
             pathStr += Advance();
         }
         Expect('>');
-        return Path::Parse(pathStr);
+        if (anchor.IsEmpty()) return Path::Parse(pathStr);
+        // Existing layers use <> as an empty item in a relationship list.
+        if (pathStr.empty()) return {};
+        Path path = RelativePath::Parse(pathStr).Anchor(anchor);
+        if (path.IsEmpty() || path.IsAbsoluteRoot()) Error("Invalid property target");
+        return path;
     }
 
     bool PeekPathRef() {
@@ -1418,6 +1424,8 @@ private:
                     auto order = ParseStringList();
                     primSpec.SetField(FieldNames::propertyOrder,
                         Value(Value::ArrayTag{}, TypeId::Unknown, std::move(order)));
+                } else {
+                    ParseProperty(primPath, "reorder");
                 }
                 RequirePrimItemTerminator(/*allowSemicolon=*/true,
                                           "reorder statement", startLine);
@@ -1441,12 +1449,52 @@ private:
     // Properties (Attributes and Relationships)
     // ============================================================
 
-    void ParseProperty(const Path& primPath) {
+    // Both connectionPaths and targetPaths are anchored at their owning
+    // prim. Separate edits on one spec belong to the same list operation.
+    Value ParsePathListOp(const Path& primPath, const std::string& prefix,
+                          const Value* previous) {
+        std::vector<Path> targets;
+        auto readTarget = [&]() {
+            Path path = ParsePathRef(primPath);
+            if (!path.IsEmpty()) targets.push_back(std::move(path));
+        };
+        if (PeekPathRef()) {
+            readTarget();
+        } else if (MatchChar('[')) {
+            while (!PeekChar(']')) {
+                readTarget();
+                SkipWhitespaceAndComments();
+                if (PeekChar(',')) Advance();
+            }
+            ExpectChar(']');
+        } else if (!MatchIdentifier("None")) {
+            Error("Expected a path, path list or None");
+        }
+
+        ListOp<Path> op;
+        if (previous) {
+            if (const auto* existing = previous->Get<ListOp<Path>>()) op = *existing;
+        }
+        if (prefix.empty()) return Value(ListOp<Path>::CreateExplicit(std::move(targets)));
+        if (prefix == "prepend") op.SetPrependedItems(std::move(targets));
+        else if (prefix == "append") op.SetAppendedItems(std::move(targets));
+        else if (prefix == "delete") op.SetDeletedItems(std::move(targets));
+        else {
+            ListOp<Path>::LegacyEdits edits;
+            if (const auto* existing = op.GetLegacyEdits()) edits = *existing;
+            if (prefix == "add") edits.added = std::move(targets);
+            else edits.ordered = std::move(targets);
+            op.SetLegacyEdits(std::move(edits));
+        }
+        return Value(std::move(op));
+    }
+
+    void ParseProperty(const Path& primPath, std::string listOpPrefix = {}) {
         SkipWhitespaceAndComments();
 
-        // Handle listop prefixes on properties: delete/append/prepend
-        std::string listOpPrefix;
-        if (PeekIdentifier("delete") || PeekIdentifier("append") || PeekIdentifier("prepend")) {
+        if (listOpPrefix.empty() &&
+            (PeekIdentifier("delete") || PeekIdentifier("append") ||
+             PeekIdentifier("prepend") || PeekIdentifier("add"))) {
             // Save position — could be a listop prefix or a type name
             size_t save = pos_;
             int saveLine = line_, saveCol = col_;
@@ -1511,7 +1559,14 @@ private:
             std::string suffix = ParseIdentifier();
             SkipWhitespaceAndComments();
             ExpectChar('=');
-            ParseAttributeSuffix(attrSpec, typeName, suffix);
+            if (suffix == "connect") {
+                const auto* spec = layer_.GetSpec(attrPath);
+                const auto* prev = spec ? spec->GetField(FieldNames::connectionPaths) : nullptr;
+                attrSpec.SetField(FieldNames::connectionPaths,
+                                  ParsePathListOp(primPath, listOpPrefix, prev));
+            } else {
+                ParseAttributeSuffix(attrSpec, typeName, suffix);
+            }
         }
         // Assignment
         else if (MatchChar('=')) {
@@ -1562,36 +1617,6 @@ private:
                 tsDict[TimeSampleKey(time)] = std::move(val);
             }
             attrSpec.SetField(FieldNames::timeSamples, Value(std::move(tsDict)));
-        }
-        else if (suffix == "connect") {
-            SkipWhitespaceAndComments();
-            if (PeekIdentifier("None")) {
-                MatchIdentifier("None");
-            } else {
-                // Spec §6.6.3 + §12.2.6: connectionPaths is a path-typed
-                // list op. Store as ListOp<Path> so the type round-trips
-                // and combining can fold opinions without re-parsing.
-                std::vector<Path> targets;
-                if (PeekPathRef()) {
-                    targets.push_back(ParsePathRef());
-                } else if (PeekChar('[')) {
-                    ExpectChar('[');
-                    while (!PeekChar(']')) {
-                        SkipWhitespaceAndComments();
-                        if (PeekChar(']')) break;
-                        targets.push_back(ParsePathRef());
-                        SkipWhitespaceAndComments();
-                        if (PeekChar(',')) Advance();
-                    }
-                    ExpectChar(']');
-                }
-                if (!targets.empty()) {
-                    ListOp<Path> listOp;
-                    listOp.SetExplicitItems(std::move(targets));
-                    attrSpec.SetField(FieldNames::connectionPaths,
-                                      Value(std::move(listOp)));
-                }
-            }
         }
         else if (suffix == "spline") {
             ParseSplineBlock(attrSpec);
@@ -1922,56 +1947,9 @@ private:
         }
         else if (MatchChar('=')) {
             SkipWhitespaceAndComments();
-            // Spec §6.6.3 + §12.2.6: targetPaths is a path-typed list op.
-            // Store as ListOp<Path> so the type is preserved through
-            // queries, encoding, and cross-opinion combining.
-            std::vector<Path> targets;
-            bool isBlocked = false;
-
-            if (PeekIdentifier("None")) {
-                MatchIdentifier("None");
-                isBlocked = true;
-            } else if (PeekPathRef()) {
-                auto p = ParsePathRef();
-                if (!p.IsEmpty()) targets.push_back(std::move(p));
-            } else if (PeekChar('[')) {
-                ExpectChar('[');
-                while (!PeekChar(']')) {
-                    SkipWhitespaceAndComments();
-                    if (PeekChar(']')) break;
-                    auto p = ParsePathRef();
-                    if (!p.IsEmpty()) targets.push_back(std::move(p));
-                    SkipWhitespaceAndComments();
-                    if (PeekChar(',')) Advance();
-                }
-                ExpectChar(']');
-            }
-
-            if (isBlocked) {
-                relSpec.SetField(FieldNames::targetPaths, Value(ValueBlock{}));
-            } else if (!targets.empty()) {
-                ListOp<Path> listOp;
-                if (listOpPrefix.empty()) {
-                    listOp.SetExplicitItems(targets);
-                } else if (listOpPrefix == "prepend") {
-                    listOp.SetPrependedItems(targets);
-                } else if (listOpPrefix == "append") {
-                    listOp.SetAppendedItems(targets);
-                } else if (listOpPrefix == "delete") {
-                    listOp.SetDeletedItems(targets);
-                }
-
-                // Combine with existing listop if present (multiple
-                // listop-prefix lines on the same spec accumulate).
-                auto* existing = relSpec.GetField(FieldNames::targetPaths);
-                if (existing && !existing->IsBlock()) {
-                    auto* existingOp = existing->Get<ListOp<Path>>();
-                    if (existingOp) {
-                        listOp = listOp.Combine(*existingOp);
-                    }
-                }
-                relSpec.SetField(FieldNames::targetPaths, Value(std::move(listOp)));
-            }
+            auto value = ParsePathListOp(primPath, listOpPrefix,
+                                         relSpec.GetField(FieldNames::targetPaths));
+            relSpec.SetField(FieldNames::targetPaths, std::move(value));
         }
 
         // Optional metadata — same rationale as the attribute branch:

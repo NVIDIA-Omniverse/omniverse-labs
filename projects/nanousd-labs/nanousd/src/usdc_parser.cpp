@@ -1866,11 +1866,14 @@ private:
         bool makeExplicit = (header & 0x01) != 0;
 
         if (addExplicit) { auto items = ReadListOpItems(readPath); listOp.SetExplicitItems(std::move(items)); }
-        if (addItems) { ReadListOpItems(readPath); }
+        ListOp<Path>::LegacyEdits edits;
+        if (addItems) edits.added = ReadListOpItems(readPath);
         if (prependItems) { auto items = ReadListOpItems(readPath); if (!addExplicit) listOp.SetPrependedItems(std::move(items)); }
         if (appendItems) { auto items = ReadListOpItems(readPath); if (!addExplicit) listOp.SetAppendedItems(std::move(items)); }
         if (header & 0x08) { auto items = ReadListOpItems(readPath); if (!addExplicit) listOp.SetDeletedItems(std::move(items)); }
-        if (header & 0x10) { ReadListOpItems(readPath); }
+        if (header & 0x10) edits.ordered = ReadListOpItems(readPath);
+        if (!addExplicit && (!edits.added.empty() || !edits.ordered.empty()))
+            listOp.SetLegacyEdits(std::move(edits));
 
         if (makeExplicit && !addExplicit) { listOp.SetExplicitItems({}); }
         return Value(std::move(listOp));

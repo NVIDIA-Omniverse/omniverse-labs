@@ -8993,6 +8993,44 @@ void TestListOpGetItemsOverlap() {
 // Write Operations
 // ============================================================
 
+void TestPathListEdits() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Panel" {
+    add rel link = [<A>, <B>, <C>]
+    prepend rel link = <D>
+    reorder rel link = [<C>, <D>]
+    custom double shade
+    add double shade.connect = [<A.out>, <B.out>, <C.out>]
+    prepend double shade.connect = <D.out>
+    reorder double shade.connect = [<C.out>, <D.out>]
+}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto binary = ParseUsdc(bytes.data(), bytes.size());
+    assert(binary.success);
+    auto text = ParseUsda(WriteUsda(binary.layer));
+    assert(text.success);
+    for (const auto* layer : {&parsed.layer, &binary.layer, &text.layer}) {
+        auto composed = Compose(*layer, "");
+        assert(composed.success);
+        auto stage = Stage::CreateFromComposedLayer(std::move(composed.graph));
+        auto panel = stage.GetPrimAtPath(Path::Parse("/Panel"));
+        const auto targets = panel.GetRelationship("link").GetTargets();
+        auto shade = panel.GetAttribute("shade");
+        assert(shade.IsCustom());
+        const auto connections = shade.GetConnections();
+        assert(targets.size() == 4 && connections.size() == 4);
+        size_t i = 0;
+        for (const auto* part : {"C", "D", "A", "B"}) {
+            auto path = panel.GetPath().AppendChild(part);
+            assert(targets[i] == path);
+            assert(connections[i] == path.AppendProperty("out"));
+            ++i;
+        }
+    }
+}
+
 void TestEditThroughReference() {
     auto parsed = ParseUsda(R"(#usda 1.0
 def "Source" {
@@ -12048,6 +12086,7 @@ int main() {
     TestUsdzPackageWrite();
 
     std::cout << "\n=== Write Operations ===\n";
+    TestPathListEdits();
     TestEditThroughReference();
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();

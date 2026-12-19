@@ -1021,10 +1021,15 @@ static ListOp<Path> MapPathListOpToTarget(
         return ListOp<Path>::CreateExplicit(
             MapPathListItemsToTarget(lop.GetExplicitItems(), mapping));
     }
-    return ListOp<Path>::CreateComposable(
+    auto result = ListOp<Path>::CreateComposable(
         MapPathListItemsToTarget(lop.GetPrependedItems(), mapping),
         MapPathListItemsToTarget(lop.GetAppendedItems(), mapping),
         MapPathListItemsToTarget(lop.GetDeletedItems(), mapping));
+    if (const auto* edits = lop.GetLegacyEdits()) {
+        result.SetLegacyEdits({MapPathListItemsToTarget(edits->added, mapping),
+                               MapPathListItemsToTarget(edits->ordered, mapping)});
+    }
+    return result;
 }
 
 // Spec §12.2.6 — combine a generic listop metadata field across the
@@ -1052,6 +1057,7 @@ static std::optional<ListOp<T>> ResolveListOpField(
         SpecType specType) {
     if (!primIndex) return std::nullopt;
     std::optional<ListOp<T>> accumulator;
+    std::vector<ListOp<T>> deferred;
     for (const auto& entry : primIndex->entries) {
         const Layer& layer = graph.GetLayer(entry.layerIndex);
         Path sourcePath = OpinionSourcePath(entry, path);
@@ -1080,6 +1086,13 @@ static std::optional<ListOp<T>> ResolveListOpField(
         ListOp<T> contribution = *lop;
         if constexpr (std::is_same_v<T, Path>) {
             contribution = MapPathListOpToTarget(*lop, entry.pathMapping);
+            // Legacy order edits need the complete list below them.
+            if (contribution.GetLegacyEdits()) {
+                if (accumulator) deferred.push_back(std::move(*accumulator));
+                deferred.push_back(std::move(contribution));
+                accumulator.reset();
+                continue;
+            }
         }
         if (!accumulator) {
             accumulator = std::move(contribution);
@@ -1087,6 +1100,13 @@ static std::optional<ListOp<T>> ResolveListOpField(
             // accumulator is stronger; lop is the next weaker contribution.
             accumulator = accumulator->Combine(contribution);
         }
+    }
+    if (!deferred.empty()) {
+        auto result = ListOp<T>::CreateExplicit(accumulator ? accumulator->GetItems()
+                                                          : std::vector<T>{});
+        for (auto it = deferred.rbegin(); it != deferred.rend(); ++it)
+            result = it->Combine(result);
+        return result;
     }
     return accumulator;
 }
@@ -1555,39 +1575,9 @@ void SortByPathElementOrder(std::vector<Token>& names) {
     std::sort(names.begin(), names.end(), PathElementTokenLess);
 }
 
-// Child order edits permute runs. The prefix before the first named
-// child stays in place. Each named child carries the unnamed siblings
-// that follow it, up to the next named child.
 bool ApplyPrimOrder(std::vector<Token>& names, const Value* field) {
     const auto* order = field ? field->Get<std::vector<std::string>>() : nullptr;
-    if (!order || order->size() < 2 || names.size() < 2) return false;
-
-    std::unordered_map<Token, size_t, Token::Hash> rank;
-    rank.reserve(order->size());
-    for (const auto& name : *order) rank.emplace(Token(name), rank.size());
-    struct Run { size_t start = 0, count = 0; };
-    std::vector<Run> runs(rank.size());
-    size_t prefix = 0;
-    Run* active = nullptr;
-    for (size_t i = 0; i < names.size(); ++i) {
-        auto it = rank.find(names[i]);
-        if (it != rank.end()) {
-            active = &runs[it->second];
-            active->start = i;
-        }
-        if (active) ++active->count;
-        else ++prefix;
-    }
-
-    std::vector<Token> result;
-    result.reserve(names.size());
-    result.insert(result.end(), names.begin(), names.begin() + prefix);
-    for (const auto& run : runs) {
-        auto first = names.begin() + run.start;
-        result.insert(result.end(), first, first + run.count);
-    }
-    names = std::move(result);
-    return true;
+    return order && detail::ApplyListOrder(names, *order);
 }
 
 bool SortAndApplyComposedPrimOrder(std::vector<Token>& childNames,

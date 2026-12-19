@@ -5,11 +5,51 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace nanousd {
+
+namespace detail {
+
+// Each named item carries the unnamed items that follow it. Leave the
+// prefix before the first named item in place.
+template <typename T, typename U>
+bool ApplyListOrder(std::vector<T>& names, const std::vector<U>& order) {
+    if (order.size() < 2 || names.size() < 2) return false;
+    std::unordered_map<T, size_t> rank;
+    rank.reserve(order.size());
+    for (const auto& name : order) rank.emplace(T(name), rank.size());
+    struct Run { size_t start = 0, count = 0; };
+    std::vector<Run> runs(rank.size());
+    size_t prefix = 0;
+    Run* active = nullptr;
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto it = rank.find(names[i]);
+        if (it != rank.end()) {
+            active = &runs[it->second];
+            if (active->count) return false;  // Malformed duplicate item.
+            active->start = i;
+        }
+        if (active) ++active->count;
+        else ++prefix;
+    }
+
+    std::vector<T> result;
+    result.reserve(names.size());
+    result.insert(result.end(), names.begin(), names.begin() + prefix);
+    for (const auto& run : runs) {
+        auto first = names.begin() + run.start;
+        result.insert(result.end(), first, first + run.count);
+    }
+    names = std::move(result);
+    return true;
+}
+
+} // namespace detail
 
 // List operations per spec Section 6.6.3.
 // A ListOp is either "explicit" or "composable" (append/prepend/delete).
@@ -50,6 +90,20 @@ public:
     const std::vector<T>& GetAppendedItems() const { return appended_; }
     const std::vector<T>& GetDeletedItems() const { return deleted_; }
 
+    // Legacy files can add missing items without moving existing ones
+    // or reorder groups after applying the rest of the operation.
+    struct LegacyEdits {
+        std::vector<T> added;
+        std::vector<T> ordered;
+    };
+    const LegacyEdits* GetLegacyEdits() const {
+        return isExplicit_ ? nullptr : legacy_.get();
+    }
+    void SetLegacyEdits(LegacyEdits edits) {
+        isExplicit_ = false;
+        legacy_ = std::make_shared<LegacyEdits>(std::move(edits));
+    }
+
     // --- Mutators ---
 
     void SetExplicitItems(std::vector<T> v) { explicit_ = std::move(v); isExplicit_ = true; }
@@ -65,6 +119,7 @@ public:
         if (isExplicit_) {
             return explicit_;
         }
+        if (legacy_) return CombineComposableWithExplicit(CreateExplicit({})).explicit_;
         std::vector<T> result;
         std::unordered_set<T> appendSet(appended_.begin(), appended_.end());
         for (const auto& p : prepended_) {
@@ -91,6 +146,10 @@ public:
             return CombineComposableWithExplicit(weaker);
         }
 
+        // Legacy add/reorder require a concrete weaker sequence.
+        if (legacy_ || weaker.legacy_)
+            return CombineComposableWithExplicit(CreateExplicit(weaker.GetItems()));
+
         // S composable + C composable => new composable
         return CombineComposableWithComposable(weaker);
     }
@@ -103,6 +162,7 @@ public:
 
         ListOp result;
         result.isExplicit_ = false;
+        result.legacy_ = legacy_;
         result.appended_ = appended_;
 
         std::unordered_set<T> appendSet(appended_.begin(), appended_.end());
@@ -130,6 +190,9 @@ public:
     bool operator==(const ListOp& other) const {
         if (isExplicit_ != other.isExplicit_) return false;
         if (isExplicit_) return explicit_ == other.explicit_;
+        if (bool(legacy_) != bool(other.legacy_)) return false;
+        if (legacy_ && (legacy_->added != other.legacy_->added ||
+                        legacy_->ordered != other.legacy_->ordered)) return false;
         return appended_ == other.appended_ &&
                prepended_ == other.prepended_ &&
                deleted_ == other.deleted_;
@@ -171,6 +234,13 @@ private:
             }
         }
 
+        if (legacy_) {
+            for (const auto& item : legacy_->added) {
+                if (!sAppend.count(item) && seen.insert(item).second)
+                    result.explicit_.push_back(item);
+            }
+        }
+
         // S.append items
         for (const auto& a : appended_) {
             if (seen.find(a) == seen.end()) {
@@ -179,6 +249,7 @@ private:
             }
         }
 
+        if (legacy_) detail::ApplyListOrder(result.explicit_, legacy_->ordered);
         return result;
     }
 
@@ -248,6 +319,7 @@ private:
         return result;
     }
 
+    std::shared_ptr<const LegacyEdits> legacy_;
     bool isExplicit_ = false;
     std::vector<T> explicit_;
     std::vector<T> prepended_;

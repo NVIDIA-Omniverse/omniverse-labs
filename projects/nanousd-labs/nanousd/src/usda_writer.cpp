@@ -895,6 +895,22 @@ static void WritePathListValue(std::ostringstream& out, const Value& field) {
     }
 }
 
+template <typename Prefix>
+static void WritePathEdits(std::ostringstream& out, const ListOp<Path>* op, Prefix prefix) {
+    if (!op || op->IsExplicit()) return;
+    auto write = [&](const char* keyword, const std::vector<Path>& items) {
+        if (items.empty()) return;
+        auto text = [](const Path& p) { return "<" + p.GetText() + ">"; };
+        prefix(keyword);
+        out << " = " << FormatListOpItems(items, text) << "\n";
+    };
+    write("delete", op->GetDeletedItems());
+    if (auto* edits = op->GetLegacyEdits()) write("add", edits->added);
+    write("prepend", op->GetPrependedItems());
+    write("append", op->GetAppendedItems());
+    if (auto* edits = op->GetLegacyEdits()) write("reorder", edits->ordered);
+}
+
 static void WriteAttributeByName(UsdaOutput& out,
                                  const std::string& propName,
                                  const Spec& spec, const std::string& indent) {
@@ -922,8 +938,13 @@ static void WriteAttributeByName(UsdaOutput& out,
     const Value* splineField = spec.GetField(FieldNames::spline);
     const Value* connField = spec.GetField(FieldNames::connectionPaths);
 
-    auto writeAttributePrefix = [&]() {
-        out << indent << custPfx << varPfx;
+    const auto* connOp = connField ? connField->Get<ListOp<Path>>() : nullptr;
+    const bool listEdits = connOp && !connOp->IsExplicit();
+    auto writeAttributePrefix = [&](const char* keyword = nullptr) {
+        out << indent;
+        if (keyword) out << keyword << " ";
+        else out << custPfx;
+        out << varPfx;
         if (!typeName.empty()) {
             out << typeName;
             if (defField && defField->IsArray() &&
@@ -936,6 +957,13 @@ static void WriteAttributeByName(UsdaOutput& out,
 
     auto writeConnection = [&]() {
         if (!connField) return;
+        if (listEdits) {
+            WritePathEdits(out, connOp, [&](const char* keyword) {
+                writeAttributePrefix(keyword);
+                out << ".connect";
+            });
+            return;
+        }
         writeAttributePrefix();
         out << ".connect = ";
         WritePathListValue(out, *connField);
@@ -944,7 +972,8 @@ static void WriteAttributeByName(UsdaOutput& out,
 
     // Metadata belongs on a declaration, never between the property
     // name and a .timeSamples, .spline or .connect suffix.
-    if (defField || !attrMeta.empty() || (!tsField && !splineField && !connField)) {
+    if (defField || !attrMeta.empty() || (listEdits && spec.GetCustom()) ||
+        (!tsField && !splineField && !connField)) {
         writeAttributePrefix();
         if (defField) out << " = " << FormatValue(*defField);
         if (!attrMeta.empty()) WriteMetadataBlock(out, spec, indent);
@@ -987,37 +1016,11 @@ static void WriteRelationshipByName(std::ostringstream& out,
     if (spec.GetCustom()) out << "custom ";
     out << "rel " << propName;
 
-    if (auto* tf = spec.GetField(FieldNames::targetPaths)) {
-        // Emit a path-typed listop. After the parser change targetPaths
-        // is stored as ListOp<Path>; a string-typed fallback is kept so
-        // any in-memory writer caller still constructing the legacy
-        // string variant continues to serialize correctly.
-        auto emit = [&](const auto& items) {
-            if (items.size() == 1) {
-                out << " = <" << items[0] << ">";
-            } else if (!items.empty()) {
-                out << " = [";
-                bool first = true;
-                for (const auto& t : items) {
-                    if (!first) out << ", ";
-                    out << "<" << t << ">";
-                    first = false;
-                }
-                out << "]";
-            }
-        };
-        if (auto* plop = tf->Get<ListOp<Path>>()) {
-            const auto& items = plop->IsExplicit() ? plop->GetExplicitItems()
-                                                    : plop->GetAppendedItems();
-            std::vector<std::string> texts;
-            texts.reserve(items.size());
-            for (const auto& p : items) texts.push_back(p.GetText());
-            emit(texts);
-        } else if (auto* lop = tf->Get<ListOp<std::string>>()) {
-            const auto& items = lop->IsExplicit() ? lop->GetExplicitItems()
-                                                   : lop->GetAppendedItems();
-            emit(items);
-        }
+    const auto* targets = spec.GetField(FieldNames::targetPaths);
+    const auto* op = targets ? targets->Get<ListOp<Path>>() : nullptr;
+    if (targets && (!op || op->IsExplicit())) {
+        out << " = ";
+        WritePathListValue(out, *targets);
     }
 
     // Relationship metadata
@@ -1027,6 +1030,9 @@ static void WriteRelationshipByName(std::ostringstream& out,
     }
     if (!meta.empty()) WriteMetadataBlock(out, spec, indent);
     out << "\n";
+    WritePathEdits(out, op, [&](const char* keyword) {
+        out << indent << keyword << " rel " << propName;
+    });
 }
 
 // ============================================================
