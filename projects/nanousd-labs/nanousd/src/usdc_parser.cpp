@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1935,7 +1936,9 @@ private:
     }
 
     Value ReadTokenVector() {
-        uint64_t count = reader_.ReadU64();
+        uint64_t count;
+        if (!reader_.Read(&count) || count > reader_.Remaining() / sizeof(uint32_t))
+            throw std::runtime_error("USDC token vector truncated");
         std::vector<std::string> tokens;
         for (uint64_t i = 0; i < count; ++i) {
             tokens.push_back(GetToken(reader_.ReadU32()));
@@ -2235,6 +2238,39 @@ private:
     // Build Layer from decoded data
     // ============================================================
 
+    // PATHS includes targets and connection paths and need not preserve
+    // sibling order. Follow primChildren when present, keeping any extra
+    // paths after the authored children. Keep names and cached paths paired.
+    static void OrderPrimChildren(const Spec& spec, std::vector<Token>& names,
+                                  std::vector<Path>& paths) {
+        const auto* value = spec.GetField(FieldNames::primChildren);
+        const auto* order = value ? value->Get<std::vector<std::string>>() : nullptr;
+        if (!order || order->empty()) return;
+
+        if (order->size() <= names.size() &&
+            std::equal(order->begin(), order->end(), names.begin(),
+                       [](const std::string& s, Token t) { return s == t.GetString(); }))
+            return;
+        std::unordered_map<Token, size_t, Token::Hash> positions;
+        positions.reserve(names.size());
+        for (size_t i = 0; i < names.size(); ++i) positions.emplace(names[i], i);
+
+        size_t next = 0;
+        for (const auto& name : *order) {
+            auto pos = positions.find(Token(name));
+            if (pos == positions.end() || pos->second < next) continue;
+            const size_t i = pos->second;
+            if (i == next) {
+                ++next;
+                continue;
+            }
+            std::swap(names[next], names[i]);
+            std::swap(paths[next], paths[i]);
+            positions.at(names[i]) = i;
+            pos->second = next++;
+        }
+    }
+
     void BuildLayer() {
         // The Layer's decode backing — owned by the Layer below,
         // referenced by every deferred Spec via raw pointer. Built
@@ -2297,14 +2333,6 @@ private:
             }
         }
 
-        // Inject pre-built indices from ReconstructPaths (avoids per-spec AddToIndex)
-        store->SetIndices(std::move(prebuiltPrimChildren_),
-                          std::move(prebuiltPrimChildPaths_),
-                          std::move(prebuiltPrimProperties_));
-        layer_ = Layer(std::move(store));
-        // Restore the layer spec (Layer constructor creates a fresh one)
-        layer_.GetLayerSpec() = std::move(layerSpec);
-
         // Now that the per-spec loop is done with its direct reads,
         // move the section vectors into the backing state so the
         // backing's DecodeField/DecodeAllFields can use them.
@@ -2317,11 +2345,19 @@ private:
             state->flatFieldSetIndices = std::move(flatFieldSetIndices_);
             state->paths = std::move(paths_);
             state->versionMinor = versionMinor_;
-            // Hand the populated backing to the Layer; Specs already
-            // hold raw pointers to it.
-            layer_.SetDecodeBacking(state);
         }
 
+        for (auto& [parent, names] : prebuiltPrimChildren_) {
+            if (names.size() < 2) continue;
+            const Spec* spec = parent.IsAbsoluteRoot() ? &layerSpec : store->GetSpec(parent);
+            if (spec) OrderPrimChildren(*spec, names, prebuiltPrimChildPaths_.at(parent));
+        }
+        store->SetIndices(std::move(prebuiltPrimChildren_),
+                          std::move(prebuiltPrimChildPaths_),
+                          std::move(prebuiltPrimProperties_));
+        layer_ = Layer(std::move(store));
+        layer_.GetLayerSpec() = std::move(layerSpec);
+        if (state) layer_.SetDecodeBacking(state);
         PostProcessSubLayers();
     }
 

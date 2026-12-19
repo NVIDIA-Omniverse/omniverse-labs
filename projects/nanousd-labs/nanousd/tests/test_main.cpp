@@ -4065,6 +4065,26 @@ def Scope "Other" {}
 
 void TestStagePopulationConsistency() {
     {
+        // The PATHS section sorts EmptyBody first. The authored primChildren
+        // list puts Root first, including on a deferred, file-backed read.
+        auto stage = Stage::Open("tests/usdc/comments_whitespace.usdc");
+        assert(stage.IsValid());
+        auto roots = stage.GetRootPrims();
+        assert(roots.size() == 4);
+        assert(roots[0].GetName() == "Root");
+        assert(roots[1].GetName() == "WhitespaceVariations");
+        assert(roots[2].GetName() == "EmptyBody");
+        assert(roots[3].GetName() == "NestedEmpty");
+        auto bytes = WriteUsdc(FlattenStage(stage));
+        auto parsed = ParseUsdc(bytes.data(), bytes.size());
+        assert(parsed.success);
+        const auto& names = parsed.layer.GetChildNames(Path::AbsoluteRoot());
+        assert(names.size() == roots.size());
+        for (size_t i = 0; i < names.size(); ++i)
+            assert(names[i] == roots[i].GetName());
+    }
+
+    {
         auto stage = Stage::Open(
             "tests/composition/stage_population_inactive_default.usda");
         assert(stage.IsValid());
