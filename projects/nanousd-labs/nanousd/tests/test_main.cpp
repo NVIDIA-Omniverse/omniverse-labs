@@ -8941,6 +8941,54 @@ def Xform "Root" {
     std::cout << "OK\n";
 }
 
+void TestWriteOrderingAndMetadata() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+(
+    "Layer comment"
+    doc = "Layer documentation"
+)
+reorder rootPrims = ["B", "A"]
+def "A" (
+    "Prim comment"
+    doc = "Prim documentation"
+)
+{
+    reorder nameChildren = ["Y", "X"]
+    reorder properties = ["b", "a"]
+    int a = 1
+    int b = 2
+    def "X" {}
+    def "Y" {}
+}
+def "B" {}
+)");
+    assert(parsed.success);
+    auto bytes = WriteUsdc(parsed.layer);
+    auto read = ParseUsdc(bytes.data(), bytes.size());
+    assert(read.success);
+    for (const Layer* layer : {&parsed.layer, &read.layer}) {
+        const auto* spec = layer->GetPrimSpec(Path::Parse("/A"));
+        assert(spec && spec->GetComment() == "Prim comment");
+        assert(spec->GetDocumentation() == "Prim documentation");
+        assert(layer->GetLayerSpec().GetComment() == "Layer comment");
+        assert(layer->GetLayerSpec().GetDocumentation() == "Layer documentation");
+        auto text = WriteUsda(*layer);
+        assert(text.find("reorder rootPrims = [\"B\", \"A\"]") != std::string::npos);
+        assert(text.find("reorder nameChildren = [\"Y\", \"X\"]") != std::string::npos);
+        assert(text.find("reorder properties = [\"b\", \"a\"]") != std::string::npos);
+        assert(text.find("comment =") == std::string::npos);
+        assert(ParseUsda(text).success);
+    }
+
+    auto stage = Stage::Open("tests/composition/instancing_variant_root.usda");
+    auto text = WriteUsda(FlattenStage(stage));
+    assert(text.find("InstanceHigh") != std::string::npos);
+    assert(text.find("variantSelection") == std::string::npos);
+    assert(text.find("variantSetNames") == std::string::npos);
+    assert(ParseUsda(text).success);
+    std::cout << "  Resolved variants, comments and namespace order: OK\n";
+}
+
 void TestUsdcLiteralBlockSizes() {
     auto empty = WriteUsdc(Layer{});
     assert(ParseUsdc(empty.data(), empty.size()).success);
@@ -11553,6 +11601,7 @@ int main() {
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();
+    TestWriteOrderingAndMetadata();
     TestUsdcLiteralBlockSizes();
     TestWriteSampledValuesAndDictionaries();
     TestWriteClearAndBlock();

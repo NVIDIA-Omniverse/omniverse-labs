@@ -634,6 +634,7 @@ static bool IsStructuralField(const std::string& name) {
         || name == "spline"
         || name == "targetPaths" || name == "connectionPaths"
         || name == "primChildren" || name == "propertyChildren"
+        || name == "primOrder" || name == "propertyOrder"
         || name == "variantSetChildren" || name == "variantChildren";
 }
 
@@ -651,7 +652,11 @@ static void WriteMetadataBlock(std::ostringstream& out, const Spec& spec,
     out << " (\n";
     for (const auto& [name, val] : meta) {
         // Handle composition arcs
-        if (name == "references") {
+        if (name == "comment") {
+            out << indent << "    " << FormatValue(*val) << "\n";
+        } else if (name == "documentation") {
+            out << indent << "    doc = " << FormatValue(*val) << "\n";
+        } else if (name == "references") {
             if (auto* lop = val->Get<ListOp<Reference>>()) {
                 if (lop->IsExplicit()) {
                     out << indent << "    references = " << FormatListOpItems(lop->GetExplicitItems(), FormatReference) << "\n";
@@ -749,6 +754,19 @@ static void WriteMetadataBlock(std::ostringstream& out, const Spec& spec,
 // Spec writers
 // ============================================================
 
+static void WriteOrder(std::ostringstream& out, const Spec& spec, const Token& field,
+                       const char* keyword, const std::string& indent) {
+    const auto* value = spec.GetField(field);
+    const auto* names = value ? value->Get<std::vector<String>>() : nullptr;
+    if (!names) return;
+    out << indent << "reorder " << keyword << " = [";
+    for (size_t i = 0; i < names->size(); ++i) {
+        if (i) out << ", ";
+        out << EscapeString((*names)[i]);
+    }
+    out << "]\n";
+}
+
 static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
                             const Path& primPath, const std::string& primName,
                             const Spec& spec, const std::string& indent);
@@ -788,6 +806,9 @@ static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
 
     out << "\n" << indent << "{\n";
     const std::string childIndent = indent + "    ";
+
+    WriteOrder(out, spec, FieldNames::primOrder, "nameChildren", childIndent);
+    WriteOrder(out, spec, FieldNames::propertyOrder, "properties", childIndent);
 
     // Properties from Layer index — O(1) lookup
     auto propNames = layer.GetPropertyNames(primPath);
@@ -1067,16 +1088,19 @@ static void WriteRelationshipByName(std::ostringstream& out,
 static void WriteLayerMetadata(std::ostringstream& out, const Spec& layerSpec) {
     bool hasAny = false;
     for (const auto& [name, val] : layerSpec.GetFields()) {
-        if (name != "subLayers") hasAny = true;
+        if (name != FieldNames::primOrder) hasAny = true;
     }
-    // subLayers counts too
-    if (layerSpec.GetField(FieldNames::subLayers)) hasAny = true;
 
     if (!hasAny) return;
 
     out << "(\n";
     for (const auto& [name, val] : layerSpec.GetFields()) {
-        if (name == "subLayers") {
+        if (name == FieldNames::primOrder) continue;
+        if (name == FieldNames::comment) {
+            out << "    " << FormatValue(val) << "\n";
+        } else if (name == FieldNames::documentation) {
+            out << "    doc = " << FormatValue(val) << "\n";
+        } else if (name == "subLayers") {
             if (auto* slp = val.Get<SubLayerPaths>()) {
                 out << "    subLayers = [\n";
                 for (size_t i = 0; i < slp->paths.size(); ++i) {
@@ -1112,6 +1136,7 @@ std::string WriteUsda(const Layer& layer) {
 
     // Layer metadata
     WriteLayerMetadata(out, layer.GetLayerSpec());
+    WriteOrder(out, layer.GetLayerSpec(), FieldNames::primOrder, "rootPrims", "");
     out << "\n";
 
     // Write root-level prims using Layer's child index

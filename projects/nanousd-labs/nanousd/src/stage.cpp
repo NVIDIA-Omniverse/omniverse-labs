@@ -3806,7 +3806,8 @@ static bool IsCompositionField(const std::string& name) {
     return name == "references" || name == "payload"
         || name == "inheritPaths" || name == "specializes"
         || name == "subLayers" || name == "subLayerOffsets"
-        || name == "layerRelocates";
+        || name == "layerRelocates" || name == "variantSelection"
+        || name == "variantSetNames";
 }
 
 // Fields that are structural ordering hints — rebuilt by flatten.

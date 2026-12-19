@@ -777,6 +777,11 @@ private:
 
         // --- Handle arrays ---
         if (val.IsArray()) {
+            if (fieldName == "primOrder" || fieldName == "propertyOrder") {
+                if (const auto* names = val.Get<std::vector<String>>()) {
+                    return EncodeTokenVector(std::vector<Token>(names->begin(), names->end()));
+                }
+            }
             return EncodeArrayRep(tid, val);
         }
 

@@ -762,13 +762,10 @@ private:
             SkipWhitespaceAndComments();
             if (PeekChar(')')) break;
 
-            // Standalone quoted string → doc/comment
+            // A standalone string is a comment. Documentation is a
+            // separate field introduced by the doc keyword.
             if (PeekQuotedString()) {
-                auto s = ParseQuotedString();
-                // Treat standalone string as documentation if not already set
-                if (spec.GetDocumentation().empty()) {
-                    spec.SetDocumentation(s);
-                }
+                spec.SetComment(ParseQuotedString());
                 continue;
             }
 
