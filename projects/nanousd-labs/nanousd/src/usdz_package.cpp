@@ -106,12 +106,12 @@ bool HasLowerExtension(std::string_view path, std::string_view ext) {
            lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
 }
 
-uint16_t ComputeLocalExtraSize(uint64_t localHeaderOffset,
-                               uint16_t nameSize,
-                               uint32_t dataSize) {
-    uint64_t endWithoutExtra = localHeaderOffset + 30u + nameSize + dataSize;
+// USDZ aligns the start of each file's data, after the local header,
+// name and extra field. The following header may start at any offset.
+uint16_t ComputeLocalExtraSize(uint64_t localHeaderOffset, uint16_t nameSize) {
+    const uint64_t dataOffset = localHeaderOffset + 30u + nameSize;
     uint16_t extraSize = static_cast<uint16_t>(
-        (kUsdzAlignment - (endWithoutExtra % kUsdzAlignment)) %
+        (kUsdzAlignment - (dataOffset % kUsdzAlignment)) %
         kUsdzAlignment);
     if (extraSize > 0 && extraSize < 4) extraSize += static_cast<uint16_t>(kUsdzAlignment);
     return extraSize;
@@ -171,10 +171,6 @@ bool AppendLocalFileHeader(std::vector<uint8_t>& out,
                            const UsdzFileEntry& entry,
                            ZipCentralWriteEntry* central,
                            std::string* error) {
-    if ((out.size() % kUsdzAlignment) != 0) {
-        if (error) *error = "Internal USDZ writer alignment error";
-        return false;
-    }
     if (out.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
         if (error) *error = "USDZ package exceeds 32-bit ZIP offset range";
         return false;
@@ -186,8 +182,7 @@ bool AppendLocalFileHeader(std::vector<uint8_t>& out,
     central->localHeaderOffset = static_cast<uint32_t>(out.size());
     central->localExtraSize =
         ComputeLocalExtraSize(central->localHeaderOffset,
-                              static_cast<uint16_t>(central->name.size()),
-                              central->size);
+                              static_cast<uint16_t>(central->name.size()));
 
     AppendU32(out, kLocalSignature);
     AppendU16(out, kZipVersion20);

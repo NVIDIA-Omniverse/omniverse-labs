@@ -768,8 +768,15 @@ static int write_stored_zip(const char* path,
         zip_write_u32(f, central[i].size);
         zip_write_u32(f, central[i].size);
         zip_write_u16(f, (uint16_t)name_len);
-        zip_write_u16(f, 0);  /* extra length */
+        /* USDZ aligns each payload. Include a four-byte ZIP extra field
+         * header in the offset so even one byte of padding is valid. */
+        const size_t start = (size_t)offset + 30u + name_len + 4u;
+        const uint16_t padding = (uint16_t)((64u - start % 64u) % 64u);
+        zip_write_u16(f, (uint16_t)(4u + padding));
         fwrite(entries[i].name, 1, name_len, f);
+        zip_write_u16(f, 0xffffu);
+        zip_write_u16(f, padding);
+        for (uint16_t j = 0; j < padding; ++j) fputc(0, f);
         fwrite(entries[i].data, 1, entries[i].size, f);
     }
 

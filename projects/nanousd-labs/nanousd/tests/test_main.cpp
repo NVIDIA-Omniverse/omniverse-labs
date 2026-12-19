@@ -7774,7 +7774,6 @@ void AssertWrittenUsdzLayout(const std::vector<uint8_t>& bytes,
         assert(extraLen == 0);
         assert(commentLen == 0);
         assert(diskStart == 0);
-        assert((localOffset % 64u) == 0);
 
         std::string name(reinterpret_cast<const char*>(bytes.data() + pos + 46),
                          nameLen);
@@ -7787,6 +7786,9 @@ void AssertWrittenUsdzLayout(const std::vector<uint8_t>& bytes,
         assert(ZipReadU32(bytes, localOffset + 22) == uncompressedSize);
         const uint16_t localNameLen = ZipReadU16(bytes, localOffset + 26);
         const uint16_t localExtraLen = ZipReadU16(bytes, localOffset + 28);
+        const size_t dataOffset = size_t(localOffset) + 30u + localNameLen + localExtraLen;
+        assert((dataOffset % 64u) == 0);
+        assert(dataOffset + uncompressedSize <= centralOffset);
         std::string localName(
             reinterpret_cast<const char*>(bytes.data() + localOffset + 30),
             localNameLen);
@@ -7835,6 +7837,17 @@ void TestUsdzPackageWrite() {
         {"scenes/root.usda", Bytes(rootText)},
         {"textures/diffuse.png", Bytes("texture bytes")},
     }, pkgEntries.string(), &error));
+    // Vary the first file's size so the next data offset exercises all
+    // 64 residues, including a gap smaller than a ZIP extra field header.
+    for (size_t n = 0; n < 64; ++n) {
+        auto archive = WriteUsdz({
+            {"root.usda", Bytes(rootText + std::string(n, ' '))},
+            {"data.bin", Bytes("abc")},
+        });
+        assert(archive.success);
+        AssertWrittenUsdzLayout(archive.data, {"root.usda", "data.bin"});
+    }
+
     auto entryBytes = ReadBinaryFile(pkgEntries);
     AssertWrittenUsdzLayout(entryBytes, {"scenes/root.usda", "textures/diffuse.png"});
     auto texture = ReadUsdzFile(pkgEntries.string() + "[textures/diffuse.png]");
