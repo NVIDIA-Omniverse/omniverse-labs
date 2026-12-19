@@ -849,11 +849,10 @@ UsdResolvedValue ResolveTimeSample(const Dictionary& samples, double time,
                 return {*sorted[i + 1].value, true};
             }
 
-            if (sorted[i].value->IsBlock() || sorted[i + 1].value->IsBlock()) {
-                return {};
-            }
-
-            if (interp == UsdInterpolationType::Held) {
+            // A block takes effect at its own time. Hold the preceding
+            // sample until then, even with linear interpolation.
+            if (sorted[i].value->IsBlock()) return {};
+            if (sorted[i + 1].value->IsBlock() || interp == UsdInterpolationType::Held) {
                 return {*sorted[i].value, true};
             }
 
@@ -881,13 +880,7 @@ Dictionary RemapTimeSamples(const Dictionary& samples, const Retiming& retiming)
     for (const auto& [timeStr, value] : samples) {
         double t = std::stod(timeStr);
         double newTime = t * retiming.scale + retiming.offset;
-        std::string newKey;
-        if (newTime == static_cast<int64_t>(newTime)) {
-            newKey = std::to_string(static_cast<int64_t>(newTime));
-        } else {
-            newKey = std::to_string(newTime);
-        }
-        remapped[newKey] = value;
+        remapped[TimeSampleKey(newTime)] = value;
     }
     return remapped;
 }
@@ -3913,12 +3906,15 @@ static void CollectClipSampleTimes(const CompositionGraph& graph,
     }
 }
 
-static std::vector<double> CollectFlattenSampleTimes(
+static Dictionary FlattenTimeSamples(
         const CompositionGraph& graph,
         const PrimIndex* primIdx,
-        const Path& attrPath) {
+        const Path& attrPath,
+        const UsdAttribute& attr) {
+    if (!primIdx) return {};
     std::vector<double> times;
-    if (!primIdx) return times;
+    Dictionary result;
+    bool strongerValue = false;
 
     for (const auto& entry : primIdx->entries) {
         const Layer& layer = graph.GetLayer(entry.layerIndex);
@@ -3926,6 +3922,19 @@ static std::vector<double> CollectFlattenSampleTimes(
         if (sourcePath.IsEmpty()) continue;
 
         if (const auto* spec = layer.GetAttributeSpec(sourcePath)) {
+            // When the strongest source is authored samples, copy them
+            // directly. Resolving each value would lose blocks and sort the
+            // whole time map again for each sample.
+            if (!strongerValue && times.empty()) {
+                const auto* field = spec->GetField(FieldNames::timeSamples);
+                const auto* values = field ? field->Get<Dictionary>() : nullptr;
+                if (values && !values->empty()) {
+                    result = RemapTimeSamples(*values, entry.retiming);
+                    ResolveAssetValuesInDict(result, graph.layerPaths[entry.layerIndex],
+                                             graph.resolver);
+                }
+                strongerValue = spec->HasField(FieldNames::defaultValue);
+            }
             CollectTimeSampleTimes(*spec, entry.retiming, times);
             CollectSplineKnotTimes(*spec, entry.retiming, times);
         }
@@ -3935,7 +3944,14 @@ static std::vector<double> CollectFlattenSampleTimes(
         }
     }
 
-    return SortUniqueSampleTimes(std::move(times));
+    // Keep the existing bake policy for additional clip and spline times.
+    for (double t : SortUniqueSampleTimes(std::move(times))) {
+        auto key = TimeSampleKey(t);
+        if (result.count(key)) continue;
+        auto resolved = attr.Get(UsdTimeCode(t));
+        if (resolved.found) result[std::move(key)] = std::move(resolved.value);
+    }
+    return result;
 }
 
 static std::optional<Value> ResolveFlattenDefaultValue(
@@ -3953,12 +3969,6 @@ static std::optional<Value> ResolveFlattenDefaultValue(
 
             const auto* authored = spec->GetField(FieldNames::defaultValue);
             if (!authored) continue;
-            if (authored->IsBlock()) {
-                if (const auto* fallback = attr.GetFallback())
-                    return *fallback;
-                return std::nullopt;
-            }
-
             Value copy = *authored;
             if (graph.resolver) {
                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
@@ -4250,18 +4260,9 @@ Layer FlattenStage(const Stage& stage) {
                     flatAttrSpec.SetField(FieldNames::defaultValue, std::move(*def));
                 }
 
-                auto sampleTimes = CollectFlattenSampleTimes(graph, primIdx, propPath);
-                if (!sampleTimes.empty()) {
-                    Dictionary sampled;
-                    for (double t : sampleTimes) {
-                        auto resolved = attr.Get(UsdTimeCode(t));
-                        if (!resolved.found || resolved.value.IsBlock()) continue;
-                        sampled[TimeSampleKey(t)] = std::move(resolved.value);
-                    }
-                    if (!sampled.empty()) {
-                        flatAttrSpec.SetField(FieldNames::timeSamples,
-                                              Value(std::move(sampled)));
-                    }
+                auto samples = FlattenTimeSamples(graph, primIdx, propPath, attr);
+                if (!samples.empty()) {
+                    flatAttrSpec.SetField(FieldNames::timeSamples, Value(std::move(samples)));
                 }
 
                 auto connections = attr.GetConnections();

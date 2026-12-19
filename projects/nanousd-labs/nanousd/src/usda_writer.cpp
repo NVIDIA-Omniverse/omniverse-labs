@@ -904,7 +904,13 @@ static void WriteAttributeByName(std::ostringstream& out,
 
     auto writeAttributePrefix = [&]() {
         out << indent << custPfx << varPfx;
-        if (!typeName.empty()) out << typeName << " ";
+        if (!typeName.empty()) {
+            out << typeName;
+            if (defField && defField->IsArray() &&
+                (typeName.size() < 2 || typeName.compare(typeName.size() - 2, 2, "[]") != 0))
+                out << "[]";
+            out << " ";
+        }
         out << propName;
     };
 
@@ -916,22 +922,19 @@ static void WriteAttributeByName(std::ostringstream& out,
         out << "\n";
     };
 
-    if (connField && !defField && !tsField && !splineField) {
-        writeConnection();
-        return;
+    // Metadata belongs on a declaration, never between the property
+    // name and a .timeSamples, .spline or .connect suffix.
+    if (defField || !attrMeta.empty() || (!tsField && !splineField && !connField)) {
+        writeAttributePrefix();
+        if (defField) out << " = " << FormatValue(*defField);
+        if (!attrMeta.empty()) WriteMetadataBlock(out, spec, indent);
+        out << "\n";
     }
 
-    if (tsField && !defField) {
-        // Write timeSamples form
-        out << indent << custPfx << varPfx;
-        if (!typeName.empty()) out << typeName << " ";
-        out << propName;
-        if (!attrMeta.empty()) {
-            WriteMetadataBlock(out, spec, indent);
-        }
+    if (tsField) {
+        writeAttributePrefix();
         out << ".timeSamples = {\n";
         if (auto* dict = tsField->Get<Dictionary>()) {
-            // Sort by numeric time value
             std::vector<std::pair<double, const Value*>> sorted;
             for (const auto& [k, v] : *dict) {
                 try { sorted.push_back({std::stod(k), &v}); } catch (...) {}
@@ -942,86 +945,11 @@ static void WriteAttributeByName(std::ostringstream& out,
             }
         }
         out << indent << "}\n";
-        writeConnection();
-        return;
     }
 
-    // spline-only (no default, no timeSamples) — emit `type name.spline = {...}`
-    // directly. Parallel to the timeSamples-only path.
-    if (splineField && !defField && !tsField) {
-        out << indent << custPfx << varPfx;
-        if (!typeName.empty()) out << typeName << " ";
-        out << propName;
-        if (!attrMeta.empty()) {
-            WriteMetadataBlock(out, spec, indent);
-        }
+    if (splineField) {
+        writeAttributePrefix();
         out << ".spline = ";
-        if (auto* s = splineField->Get<Spline>()) {
-            WriteSplineBlock(out, *s, indent);
-        } else {
-            out << "{}\n";
-        }
-        writeConnection();
-        return;
-    }
-
-    // Default value (with optional timeSamples)
-    out << indent << custPfx << varPfx;
-    if (!typeName.empty()) {
-        // Arrays get [] suffix on type (unless typeName already has it)
-        bool hasArraySuffix = typeName.size() >= 2 &&
-            typeName[typeName.size()-2] == '[' && typeName[typeName.size()-1] == ']';
-        if (defField && defField->IsArray() && !hasArraySuffix)
-            out << typeName << "[] ";
-        else
-            out << typeName << " ";
-    }
-    out << propName;
-
-    if (defField && !defField->IsBlock()) {
-        out << " = " << FormatValue(*defField);
-    } else if (!defField) {
-        // No value — bare declaration
-    }
-
-    // Attribute metadata block
-    if (!attrMeta.empty()) {
-        WriteMetadataBlock(out, spec, indent);
-    }
-    out << "\n";
-
-    // Append timeSamples block if both default and samples exist
-    if (tsField && defField) {
-        out << indent;
-        if (!typeName.empty()) {
-            bool hasArraySuffix = typeName.size() >= 2 &&
-                typeName[typeName.size()-2] == '[' && typeName[typeName.size()-1] == ']';
-            if (defField->IsArray() && !hasArraySuffix)
-                out << typeName << "[] ";
-            else
-                out << typeName << " ";
-        }
-        out << propName << ".timeSamples = {\n";
-        if (auto* dict = tsField->Get<Dictionary>()) {
-            std::vector<std::pair<double, const Value*>> sorted;
-            for (const auto& [k, v] : *dict) {
-                try { sorted.push_back({std::stod(k), &v}); } catch (...) {}
-            }
-            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-            for (const auto& [t, v] : sorted) {
-                out << indent << "    " << FormatDouble(t) << ": " << FormatValue(*v) << ",\n";
-            }
-        }
-        out << indent << "}\n";
-    }
-
-    // Append spline block when authored alongside a default (or
-    // alongside timeSamples). Splines authored without a default or
-    // timeSamples are emitted through the spline-only path above.
-    if (splineField && (defField || tsField)) {
-        out << indent;
-        if (!typeName.empty()) out << typeName << " ";
-        out << propName << ".spline = ";
         if (auto* s = splineField->Get<Spline>()) {
             WriteSplineBlock(out, *s, indent);
         } else {

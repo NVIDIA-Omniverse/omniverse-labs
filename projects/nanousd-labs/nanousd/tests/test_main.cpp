@@ -8944,6 +8944,45 @@ def Xform "Root" {
     std::cout << "OK\n";
 }
 
+void TestFlattenBlockedValues() {
+    auto parsed = ParseUsda(R"(#usda 1.0
+def "Types" {
+    float hidden = None
+    custom double value (
+        doc = "Interrupted animation"
+    )
+    double value.timeSamples = {
+        0: 1,
+        5: None,
+        10: 2,
+    }
+}
+)");
+    assert(parsed.success);
+    auto stage = Stage::CreateFromComposedLayer(std::move(parsed.layer));
+    auto attr = stage.GetPrimAtPath(Path::Parse("/Types")).GetAttribute("value");
+    auto held = attr.Get(UsdTimeCode(2));
+    assert(held.found && held.value.Get<Double>() && *held.value.Get<Double>() == 1);
+    assert(!attr.Get(UsdTimeCode(5)).found);
+    assert(!attr.Get(UsdTimeCode(7)).found);
+
+    auto flat = FlattenStage(stage);
+    auto text = ParseUsda(WriteUsda(flat));
+    auto bytes = WriteUsdc(flat);
+    auto crate = ParseUsdc(bytes.data(), bytes.size());
+    assert(text.success && crate.success);
+    for (const Layer* layer : {&flat, &text.layer, &crate.layer}) {
+        auto* hidden = layer->GetAttributeSpec(Path::Parse("/Types.hidden"));
+        assert(hidden && hidden->HasField(FieldNames::defaultValue));
+        assert(hidden->GetField(FieldNames::defaultValue)->IsBlock());
+        auto* value = layer->GetAttributeSpec(Path::Parse("/Types.value"));
+        assert(value && value->GetCustom() && value->GetDocumentation() == "Interrupted animation");
+        const auto* ts = value->GetField(FieldNames::timeSamples);
+        assert(ts && ts->Get<Dictionary>() && ts->Get<Dictionary>()->at("5").IsBlock());
+    }
+    std::cout << "  Blocked defaults and time samples: OK\n";
+}
+
 void TestTypedCrateValues() {
     auto parsed = ParseUsda(R"(#usda 1.0
 def "Types"
@@ -11698,6 +11737,7 @@ int main() {
     TestWriteScalarDefaults();
     TestWriteVectorDefaults();
     TestWriteTimeSamples();
+    TestFlattenBlockedValues();
     TestTypedCrateValues();
     TestWriteOrderingAndMetadata();
     TestUsdcLiteralBlockSizes();
