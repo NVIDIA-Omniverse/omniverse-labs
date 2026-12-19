@@ -20,6 +20,7 @@
 #include <sstream>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -1525,7 +1526,7 @@ bool IsActiveValueEnabled(const Value* activeVal) {
     return true;
 }
 
-bool ApplyOrder(std::vector<Token>& childNames, const Value* orderField) {
+bool ApplyPropertyOrder(std::vector<Token>& childNames, const Value* orderField) {
     if (!orderField) return false;
     const auto* orderVec = orderField->Get<std::vector<std::string>>();
     if (!orderVec) return false;
@@ -1555,33 +1556,90 @@ void SortByPathElementOrder(std::vector<Token>& names) {
     std::sort(names.begin(), names.end(), PathElementTokenLess);
 }
 
+// Child order edits permute runs. The prefix before the first named
+// child stays in place. Each named child carries the unnamed siblings
+// that follow it, up to the next named child.
+bool ApplyPrimOrder(std::vector<Token>& names, const Value* field) {
+    const auto* order = field ? field->Get<std::vector<std::string>>() : nullptr;
+    if (!order || order->size() < 2 || names.size() < 2) return false;
+
+    std::unordered_map<Token, size_t, Token::Hash> rank;
+    rank.reserve(order->size());
+    for (const auto& name : *order) rank.emplace(Token(name), rank.size());
+    struct Run { size_t start = 0, count = 0; };
+    std::vector<Run> runs(rank.size());
+    size_t prefix = 0;
+    Run* active = nullptr;
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto it = rank.find(names[i]);
+        if (it != rank.end()) {
+            active = &runs[it->second];
+            active->start = i;
+        }
+        if (active) ++active->count;
+        else ++prefix;
+    }
+
+    std::vector<Token> result;
+    result.reserve(names.size());
+    result.insert(result.end(), names.begin(), names.begin() + prefix);
+    for (const auto& run : runs) {
+        auto first = names.begin() + run.start;
+        result.insert(result.end(), first, first + run.count);
+    }
+    names = std::move(result);
+    return true;
+}
+
 bool SortAndApplyComposedPrimOrder(std::vector<Token>& childNames,
                                    const CompositionGraph* graph,
                                    const PrimIndex* primIndex,
                                    const Path& primPath,
                                    const Spec* fallbackSpec) {
-    bool applied = false;
-    if (graph && primIndex) {
-        for (auto it = primIndex->entries.rbegin();
-             it != primIndex->entries.rend(); ++it) {
-            const auto& entry = *it;
-            const Layer& layer = graph->GetLayer(entry.layerIndex);
-            Path sourcePath = entry.pathMapping->isIdentity ? primPath :
-                OpinionSourcePrimPath(entry, primPath);
-            if (sourcePath.IsEmpty()) continue;
-            const auto* spec = layer.GetPrimSpec(sourcePath);
-            if (!spec) continue;
-            applied = ApplyOrder(childNames,
-                                 spec->GetField(FieldNames::primOrder)) ||
-                      applied;
-        }
-        return applied;
+    if (!graph || (!primIndex && !primPath.IsAbsoluteRoot())) {
+        return ApplyPrimOrder(childNames,
+            fallbackSpec ? fallbackSpec->GetField(FieldNames::primOrder) : nullptr);
     }
 
-    return ApplyOrder(
-        childNames,
-        fallbackSpec ? fallbackSpec->GetField(FieldNames::primOrder) :
-                       nullptr);
+    auto visit = [&](auto&& apply) {
+        if (primPath.IsAbsoluteRoot()) {
+            for (size_t i = graph->arcOriginLayerCount; i-- > 0; ) {
+                const auto& layer = graph->GetLayer(i);
+                apply(layer, primPath, layer.GetLayerSpec().GetField(FieldNames::primOrder));
+            }
+            return;
+        }
+        for (auto it = primIndex->entries.rbegin(); it != primIndex->entries.rend(); ++it) {
+            const Layer& layer = graph->GetLayer(it->layerIndex);
+            Path source = it->pathMapping->isIdentity ? primPath :
+                OpinionSourcePrimPath(*it, primPath);
+            if (source.IsEmpty()) continue;
+            const auto* spec = layer.GetSpec(source);
+            if (spec) apply(layer, source, spec->GetField(FieldNames::primOrder));
+        }
+    };
+
+    bool hasOrder = false;
+    visit([&](const Layer&, const Path&, const Value* order) {
+        if (order) hasOrder = true;
+    });
+    if (!hasOrder) return false;
+
+    // A weaker reorder cannot move siblings added by stronger layers.
+    std::unordered_set<Token, Token::Hash> remaining(childNames.begin(), childNames.end());
+    std::vector<Token> result;
+    result.reserve(childNames.size());
+    visit([&](const Layer& layer, const Path& source, const Value* order) {
+        for (const auto& name : layer.GetChildNames(source)) {
+            if (remaining.erase(name)) result.push_back(name);
+        }
+        ApplyPrimOrder(result, order);
+    });
+    for (const auto& name : childNames) {
+        if (remaining.erase(name)) result.push_back(name);
+    }
+    childNames = std::move(result);
+    return true;
 }
 
 const Value* GetStrongestPropertyOrderField(const CompositionGraph* graph,
@@ -1604,7 +1662,7 @@ void SortAndApplyPropertyOrder(std::vector<Token>& names,
                                const Path& primPath,
                                const Spec* fallbackSpec) {
     SortByPathElementOrder(names);
-    ApplyOrder(names, GetStrongestPropertyOrderField(
+    ApplyPropertyOrder(names, GetStrongestPropertyOrderField(
         graph, primIndex, primPath, fallbackSpec));
 }
 
@@ -2417,6 +2475,7 @@ std::vector<Token> UsdPrim::GetAuthoredAttributeNames() const {
         appendUniqueRange(GetLayer().GetAttributeNames(path_));
     }
 
+    SortAndApplyPropertyOrder(names, graph_, primIndex_, path_, spec_);
     return names;
 }
 

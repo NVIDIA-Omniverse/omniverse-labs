@@ -4065,6 +4065,40 @@ def Scope "Other" {}
 
 void TestStagePopulationConsistency() {
     {
+        auto parsed = ParseUsda(R"(#usda 1.0
+reorder rootPrims = ["Last", "First"]
+def Scope "Head"
+{
+    reorder nameChildren = ["Y"]
+    reorder properties = ["y"]
+    int x = 1
+    int y = 2
+    def Scope "X" {}
+    def Scope "Y" {}
+}
+def Scope "First" {}
+def Scope "Middle" {}
+def Scope "Last" {}
+def Scope "Tail" {}
+)");
+        assert(parsed.success);
+        auto stage = Stage::CreateFromComposedLayer(std::move(parsed.layer));
+        auto roots = stage.GetRootPrims();
+        assert(roots.size() == 5);
+        assert(roots[0].GetName() == "Head");
+        assert(roots[1].GetName() == "Last");
+        assert(roots[2].GetName() == "Tail");
+        assert(roots[3].GetName() == "First");
+        assert(roots[4].GetName() == "Middle");
+        // A lone child name cannot change the relative order. A lone
+        // property name, however, moves that property to the front.
+        auto children = roots[0].GetChildren();
+        assert(children.size() == 2 && children[0].GetName() == "X");
+        auto attrs = roots[0].GetAuthoredAttributeNames();
+        assert(attrs.size() == 2 && attrs[0] == "y");
+    }
+
+    {
         // The PATHS section sorts EmptyBody first. The authored primChildren
         // list puts Root first, including on a deferred, file-backed read.
         auto stage = Stage::Open("tests/usdc/comments_whitespace.usdc");
@@ -4163,7 +4197,7 @@ def Xform "Parent"
 
 def Xform "Parent"
 {
-    reorder nameChildren = ["alpha"]
+    reorder nameChildren = ["alpha", "charlie"]
 }
 )";
         }
