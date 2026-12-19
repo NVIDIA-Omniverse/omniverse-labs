@@ -9,6 +9,7 @@
 #include "path_pool.h"   // for GetCachedPathElements (internal, no-copy element access)
 #include "time_sample_key.h"
 #include "value_role.h"
+#include "uri.h"
 
 #include <algorithm>
 #include <chrono>
@@ -3943,7 +3944,8 @@ static Dictionary FlattenTimeSamples(
         const CompositionGraph& graph,
         const PrimIndex* primIdx,
         const Path& attrPath,
-        const UsdAttribute& attr) {
+        const UsdAttribute& attr,
+        const AssetResolver& resolver) {
     if (!primIdx) return {};
     std::vector<double> times;
     Dictionary result;
@@ -3964,7 +3966,7 @@ static Dictionary FlattenTimeSamples(
                 if (values && !values->empty()) {
                     result = RemapTimeSamples(*values, entry.retiming);
                     ResolveAssetValuesInDict(result, graph.layerPaths[entry.layerIndex],
-                                             graph.resolver);
+                                             resolver);
                 }
                 strongerValue = spec->HasField(FieldNames::defaultValue);
             }
@@ -3991,7 +3993,8 @@ static std::optional<Value> ResolveFlattenDefaultValue(
         const CompositionGraph& graph,
         const PrimIndex* primIdx,
         const Path& attrPath,
-        const UsdAttribute& attr) {
+        const UsdAttribute& attr,
+        const AssetResolver& resolver) {
     if (primIdx) {
         for (const auto& entry : primIdx->entries) {
             const Layer& layer = graph.GetLayer(entry.layerIndex);
@@ -4003,9 +4006,9 @@ static std::optional<Value> ResolveFlattenDefaultValue(
             const auto* authored = spec->GetField(FieldNames::defaultValue);
             if (!authored) continue;
             Value copy = *authored;
-            if (graph.resolver) {
+            if (resolver) {
                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                        graph.resolver);
+                                        resolver);
             }
             return copy;
         }
@@ -4042,6 +4045,15 @@ Layer FlattenStage(const Stage& stage) {
     if (!stage.IsValid()) return flat;
 
     const auto& graph = stage.GetGraph();
+    // A live lookup can decode a local file URI to a filesystem path.
+    // Save the original identifier when it already has a scheme. A host
+    // supplying its own resolver still controls all asset rewrites.
+    const AssetResolver anchorRelative = [](const std::string& anchor, const std::string& id) {
+        return detail::HasUriSchemePrefix(id) ? id : DefaultResolve(anchor, id);
+    };
+    const auto* fn = graph.resolver.target<decltype(&DefaultResolve)>();
+    const AssetResolver& resolver = fn && *fn == &DefaultResolve
+        ? anchorRelative : graph.resolver;
 
     // Copy resolved root layer metadata, stripping composition arcs.
     // For in-memory stages the composedLayerSpec may be empty, so also
@@ -4123,7 +4135,7 @@ Layer FlattenStage(const Stage& stage) {
             const auto* desc = FieldRegistry::Instance().Find(Token(name));
             if (desc && desc->type == TypeId::Dictionary) {
                 auto combined = ResolveDictionaryField(
-                    &graph, primIdx, primPath, Token(name), graph.resolver);
+                    &graph, primIdx, primPath, Token(name), resolver);
                 if (combined)
                     flatPrimSpec.SetField(Token(name), std::move(*combined));
                 continue;
@@ -4163,10 +4175,10 @@ Layer FlattenStage(const Stage& stage) {
                 const auto* val = spec->GetField(Token(name));
                 if (!val) continue;
                 // Resolve asset path values in metadata (spec §5).
-                if (graph.resolver && val->GetTypeId() == TypeId::Asset) {
+                if (resolver && val->GetTypeId() == TypeId::Asset) {
                     Value copy = *val;
                     ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                            graph.resolver);
+                                            resolver);
                     flatPrimSpec.SetField(Token(name), std::move(copy));
                 } else {
                     flatPrimSpec.SetField(Token(name), *val);
@@ -4224,12 +4236,12 @@ Layer FlattenStage(const Stage& stage) {
                             continue;
                         if (!flatRelSpec.HasField(Token(name))) {
                             // Resolve asset path values in relationship metadata (spec §5)
-                            if (graph.resolver &&
+                            if (resolver &&
                                 (val.GetTypeId() == TypeId::Asset ||
                                  val.GetTypeId() == TypeId::Dictionary)) {
                                 Value copy = val;
                                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                                        graph.resolver);
+                                                        resolver);
                                 flatRelSpec.SetField(Token(name), std::move(copy));
                             } else {
                                 flatRelSpec.SetField(Token(name), val);
@@ -4272,12 +4284,12 @@ Layer FlattenStage(const Stage& stage) {
                             continue;
                         if (!flatAttrSpec.HasField(Token(name))) {
                             // Resolve asset path values in attribute fields (spec §2/§5)
-                            if (graph.resolver &&
+                            if (resolver &&
                                 (val.GetTypeId() == TypeId::Asset ||
                                  val.GetTypeId() == TypeId::Dictionary)) {
                                 Value copy = val;
                                 ResolveAssetValueOrDict(copy, graph.layerPaths[entry.layerIndex],
-                                                        graph.resolver);
+                                                        resolver);
                                 flatAttrSpec.SetField(Token(name), std::move(copy));
                             } else {
                                 flatAttrSpec.SetField(Token(name), val);
@@ -4289,11 +4301,11 @@ Layer FlattenStage(const Stage& stage) {
                 auto attr = valuePrim.IsValid()
                     ? valuePrim.GetAttribute(propName)
                     : prim.GetAttribute(propName);
-                if (auto def = ResolveFlattenDefaultValue(graph, primIdx, propPath, attr)) {
+                if (auto def = ResolveFlattenDefaultValue(graph, primIdx, propPath, attr, resolver)) {
                     flatAttrSpec.SetField(FieldNames::defaultValue, std::move(*def));
                 }
 
-                auto samples = FlattenTimeSamples(graph, primIdx, propPath, attr);
+                auto samples = FlattenTimeSamples(graph, primIdx, propPath, attr, resolver);
                 if (!samples.empty()) {
                     flatAttrSpec.SetField(FieldNames::timeSamples, Value(std::move(samples)));
                 }

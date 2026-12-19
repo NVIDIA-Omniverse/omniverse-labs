@@ -11238,6 +11238,22 @@ void TestPerOpinionStrongDefaultBeatsWeakTimeSamples() {
     std::cout << "  Per-opinion: strong default beats weak timeSamples: OK\n";
 }
 
+void TestFlattenAbsoluteAssetUri() {
+    const char* path = "tests/compliance/usda/asset_resolve_uri.usda";
+    const std::string uri = "file:///tmp/nanousd/local-texture.png";
+    auto stage = Stage::Open(path);
+    assert(stage.IsValid());
+    auto text = WriteUsda(FlattenStage(stage));
+    assert(text.find("@" + uri + "@") != std::string::npos);
+
+    auto remapped = Stage::Open(path, [&](const std::string& anchor, const std::string& id) {
+        return id == uri ? "custom://assets/texture.png" : DefaultResolve(anchor, id);
+    });
+    assert(remapped.IsValid());
+    text = WriteUsda(FlattenStage(remapped));
+    assert(text.find("@custom://assets/texture.png@") != std::string::npos);
+}
+
 void TestFlattenSamplesStrongDefaultOverWeakTimeSamples() {
     auto stage = Stage::Open("tests/clips/stage_ordering_root.usda");
     assert(stage.IsValid());
@@ -11710,6 +11726,7 @@ int main() {
     TestClipsDoNotOverrideLocalDefault();
     TestClipsPrimPathRemap();
     TestPerOpinionStrongDefaultBeatsWeakTimeSamples();
+    TestFlattenAbsoluteAssetUri();
     TestFlattenSamplesStrongDefaultOverWeakTimeSamples();
     TestFlattenBakesSplineToTimeSamples();
     TestFlattenSamplesClipValues();
