@@ -739,8 +739,8 @@ private:
         }
         // Skip whitespace (not newline-based comments)
         while (!AtEnd() && (Peek() == ' ' || Peek() == '\t')) Advance();
-        if (!MatchStr("1.0")) {
-            Error("Expected version '1.0' after #usda");
+        if (!MatchStr("1.0") && !MatchStr("1.1") && !MatchStr("1.3")) {
+            Error("Unsupported USDA version");
         }
         // Skip rest of version line (may have extra version components like 1.0.32)
         while (!AtEnd() && Peek() != '\n') Advance();
@@ -1717,6 +1717,8 @@ private:
         SkipSplineWS();
         ExpectSplineChar('}');
 
+        std::stable_sort(spline.knots.begin(), spline.knots.end(),
+            [](const auto& a, const auto& b) { return a.time < b.time; });
         attrSpec.SetField(FieldNames::spline, Value(std::move(spline)));
     }
 
@@ -1741,7 +1743,8 @@ private:
         }
 
         double slope = 0.0;
-        ExtrapolationMode mode = ParseExtrapolationMode(slope);
+        auto& boundary = keyword == "pre" ? spline.preLoopBoundary : spline.postLoopBoundary;
+        ExtrapolationMode mode = ParseExtrapolationMode(slope, boundary);
         if (keyword == "pre") {
             spline.preExtrapolationMode  = mode;
             spline.preExtrapolationSlope = slope;
@@ -1753,15 +1756,15 @@ private:
         }
     }
 
-    ExtrapolationMode ParseExtrapolationMode(double& slopeOut) {
+    ExtrapolationMode ParseExtrapolationMode(double& slopeOut,
+                                             std::optional<double>& boundary) {
         std::string ident = ParseSplineIdent();
-        // Optional (<slope>) suffix. Only meaningful for `sloped`;
-        // tolerated on other modes for resilience against real files
-        // that author e.g. `held(0)`.
-        if (PeekSplineChar('(')) {
-            MatchSplineChar('(');
-            slopeOut = ParseSplineNumber();
+        if (ident == "loop") ident += ParseSplineIdent();
+        if (MatchSplineChar('(')) {
+            double number = ParseSplineNumber();
             ExpectSplineChar(')');
+            if (ident.rfind("loop", 0) == 0) boundary = number;
+            else slopeOut = number;
         }
         if (ident == "none")           return ExtrapolationMode::None;
         if (ident == "held")           return ExtrapolationMode::Held;
@@ -1784,6 +1787,30 @@ private:
         return InterpolationMode::Held;  // unreachable
     }
 
+    void ParseSplineTangent(CurveType type, double& width, double& slope,
+                            TangentAlgorithm& algorithm) {
+        ExpectSplineChar('(');
+        slope = ParseSplineNumber();
+        if (MatchSplineChar(',')) {
+            if (!PeekSplineIdent("autoEase") && !PeekSplineIdent("custom")) {
+                // Bezier tangents are (width, slope). Also read the
+                // older two-number Hermite spelling for compatibility.
+                if (type == CurveType::Bezier) {
+                    width = slope;
+                    slope = ParseSplineNumber();
+                } else {
+                    width = ParseSplineNumber();
+                }
+                if (MatchSplineChar(')')) return;
+                ExpectSplineChar(',');
+            }
+            if (MatchSplineIdent("autoEase")) algorithm = TangentAlgorithm::AutoEase;
+            else if (MatchSplineIdent("custom")) algorithm = TangentAlgorithm::Custom;
+            else Error("Unknown spline tangent algorithm");
+        }
+        ExpectSplineChar(')');
+    }
+
     // Parse a single knot entry.
     void ParseSplineKnot(Spline& spline) {
         SplineKnot knot;
@@ -1792,7 +1819,8 @@ private:
         knot.value = ParseSplineNumber();
         knot.preValue = knot.value;  // single-valued unless `&` authored
         if (MatchSplineChar('&')) {
-            knot.preValue = ParseSplineNumber();
+            knot.dualValued = true;
+            knot.value = ParseSplineNumber();
         }
 
         // Zero or more ';'-prefixed tangent / custom-data clauses.
@@ -1800,24 +1828,11 @@ private:
             MatchSplineChar(';');
             SkipSplineWS();
             if (PeekSplineChar('{')) {
-                // §12.5.3.6 per-knot custom data. Not surfaced on the
-                // SplineKnot struct yet — skip the dictionary with
-                // balanced-brace matching and move on.
-                MatchSplineChar('{');
-                int depth = 1;
-                while (!AtEnd() && depth > 0) {
-                    if (Peek() == '{') ++depth;
-                    else if (Peek() == '}') --depth;
-                    if (depth > 0) Advance();
-                }
-                ExpectSplineChar('}');
+                knot.customData = std::make_shared<Dictionary>(ParseDictionary());
             } else if (PeekSplineIdent("pre")) {
                 MatchSplineIdent("pre");
-                ExpectSplineChar('(');
-                knot.preTangentSlope = ParseSplineNumber();
-                ExpectSplineChar(',');
-                knot.preTangentWidth = ParseSplineNumber();
-                ExpectSplineChar(')');
+                ParseSplineTangent(spline.curveType, knot.preTangentWidth,
+                                   knot.preTangentSlope, knot.preAlgorithm);
             } else if (PeekSplineIdent("post")) {
                 MatchSplineIdent("post");
                 // Optional interp mode before the tangent parens.
@@ -1826,11 +1841,8 @@ private:
                     knot.nextInterpolationMode = ParseInterpolationMode();
                 }
                 if (PeekSplineChar('(')) {
-                    MatchSplineChar('(');
-                    knot.postTangentSlope = ParseSplineNumber();
-                    ExpectSplineChar(',');
-                    knot.postTangentWidth = ParseSplineNumber();
-                    ExpectSplineChar(')');
+                    ParseSplineTangent(spline.curveType, knot.postTangentWidth,
+                                       knot.postTangentSlope, knot.postAlgorithm);
                 }
             } else {
                 Error("Expected 'pre', 'post', or '{' after ';' in knot");

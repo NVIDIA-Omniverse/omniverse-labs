@@ -1071,16 +1071,27 @@ static double be_samplekey(NanousdPrim prim, const char* name, int index) {
     return std::stod(it->first);
 }
 
-static float be_samplef(NanousdPrim prim, const char* name, double time, int* ok) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) { if (ok) *ok = 0; return 0.0f; }
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Linear);
-    if (!resolved.found) { if (ok) *ok = 0; return 0.0f; }
-    if (auto* h = resolved.value.Get<Half>()) { if (ok) *ok = 1; return static_cast<float>(*h); }
-    if (auto* f = resolved.value.Get<Float>()) { if (ok) *ok = 1; return *f; }
-    if (auto* d = resolved.value.Get<Double>()) { if (ok) *ok = 1; return static_cast<float>(*d); }
+// Resolve through the stage so retiming, splines, blocks and value
+// clips follow the same precedence as the C++ attribute API.
+template <class T>
+static T SampleScalar(NanousdPrim prim, const char* name, double time, int* ok) {
     if (ok) *ok = 0;
-    return 0.0f;
+    if (!prim || !name) return T{};
+    auto attr = prim->prim.GetAttribute(name);
+    if (!attr.IsValid()) return T{};
+    auto sample = attr.Get(UsdTimeCode(time));
+    if (!sample.found) return T{};
+    T value;
+    if (auto* d = sample.value.Get<Double>()) value = ConvertNumeric<T>(*d);
+    else if (auto* f = sample.value.Get<Float>()) value = ConvertNumeric<T>(*f);
+    else if (auto* h = sample.value.Get<Half>()) value = ConvertNumeric<T>(*h);
+    else return T{};
+    if (ok) *ok = 1;
+    return value;
+}
+
+static float be_samplef(NanousdPrim prim, const char* name, double time, int* ok) {
+    return SampleScalar<float>(prim, name, time, ok);
 }
 
 static int be_samplev3f(NanousdPrim prim, const char* name, double time, float out[3]) {
@@ -1627,15 +1638,7 @@ static int be_attribarrayi64(NanousdPrim prim, const char* name, int64_t* out, i
 // --- Additional time sample reads ---
 
 static double be_sampled(NanousdPrim prim, const char* name, double time, int* ok) {
-    auto* dict = GetTimeSamples(prim, name);
-    if (!dict) { if (ok) *ok = 0; return 0.0; }
-    auto resolved = ResolveTimeSample(*dict, time, UsdInterpolationType::Linear);
-    if (!resolved.found) { if (ok) *ok = 0; return 0.0; }
-    if (auto* d = resolved.value.Get<Double>()) { if (ok) *ok = 1; return *d; }
-    if (auto* f = resolved.value.Get<Float>()) { if (ok) *ok = 1; return static_cast<double>(*f); }
-    if (auto* h = resolved.value.Get<Half>()) { if (ok) *ok = 1; return static_cast<double>(static_cast<float>(*h)); }
-    if (ok) *ok = 0;
-    return 0.0;
+    return SampleScalar<double>(prim, name, time, ok);
 }
 
 // --- Array time sample reads ---
@@ -3395,19 +3398,19 @@ static int be_get_local_transform(NanousdPrim prim, double time, double out[16],
 
 static int be_write_usdc(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStage(*stage->stage);
+    Layer flat = FlattenStageForExport(*stage->stage);
     return WriteUsdcFile(flat, filepath) ? 1 : 0;
 }
 
 static int be_write_usdz(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStage(*stage->stage);
+    Layer flat = FlattenStageForExport(*stage->stage);
     return WriteUsdzFile(flat, filepath) ? 1 : 0;
 }
 
 static int be_write_usda(NanousdStage stage, const char* filepath) {
     if (!stage || !stage->IsValid() || !filepath) return 0;
-    Layer flat = FlattenStage(*stage->stage);
+    Layer flat = FlattenStageForExport(*stage->stage);
     return WriteUsdaFile(flat, filepath) ? 1 : 0;
 }
 

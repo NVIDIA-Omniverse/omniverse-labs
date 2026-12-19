@@ -557,4 +557,8 @@ private:
 // such as clips/splines are removed from the result.
 NANOUSD_CORE_API Layer FlattenStage(const Stage& stage);
 
+// Compose a standalone file while keeping editable animation curves.
+// The explicit flatten API above retains its sampled-output contract.
+NANOUSD_CORE_API Layer FlattenStageForExport(const Stage& stage);
+
 } // namespace nanousd

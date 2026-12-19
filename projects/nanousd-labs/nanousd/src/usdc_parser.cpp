@@ -825,10 +825,9 @@ private:
         // Skip 5 unused bytes
         reader_.Seek(reader_.Pos() + 5);
 
-        // AOUSD Core v1.0.1 specifies Crate 0.8.0 through 0.12.0.
-        // Reader support for 0.7.x is retained as internal legacy
-        // compatibility; the writer still emits only 0.8.0 or newer.
-        if (versionMajor_ != 0 || versionMinor_ < 7 || versionMinor_ > 12)
+        // The original 0.8–0.12 encodings remain readable, along with
+        // legacy 0.7 and the newer OpenUSD spline encodings through 0.16.
+        if (versionMajor_ != 0 || versionMinor_ < 7 || versionMinor_ > 16)
             throw std::runtime_error("Unsupported crate version " +
                 std::to_string(versionMajor_) + "." +
                 std::to_string(versionMinor_) + "." +
@@ -1445,12 +1444,14 @@ private:
         }
     }
 
-    // Spline byte-stream helpers for Crate v0.12.0.
+    // Spline byte streams start at Crate v0.12.0.
     enum class SplineCrateDataType : uint8_t {
         Unspecified = 0,
         Double = 1,
         Float = 2,
         Half = 3,
+        TimeCode = 4,
+        Duration = 5,
     };
 
     static void RequireSplineBytes(const BinaryReader& reader, size_t n) {
@@ -1530,13 +1531,15 @@ private:
 
         const uint8_t firstFlags = splineReader.ReadU8();
         const uint8_t splineVersion = firstFlags & 0x0F;
-        if (splineVersion != 1) {
+        if (splineVersion < 1 || splineVersion > 4) {
             throw std::runtime_error("Unsupported USDC spline version " +
                                      std::to_string(splineVersion));
         }
 
-        SplineCrateDataType dataType =
-            static_cast<SplineCrateDataType>((firstFlags & 0x30) >> 4);
+        const uint8_t type = (firstFlags >> 4) & (splineVersion > 2 ? 7 : 3);
+        if (type > 5 || (type == 5 && splineVersion < 4))
+            throw std::runtime_error("Unsupported USDC spline scalar type");
+        auto dataType = static_cast<SplineCrateDataType>(type);
         s.curveType = DecodeSplineCurveType((firstFlags & 0x80) != 0);
 
         const uint8_t secondFlags = splineReader.ReadU8();
@@ -1545,6 +1548,18 @@ private:
         s.postExtrapolationMode =
             DecodeSplineExtrapolation((secondFlags >> 3) & 0x07);
         const bool hasLoop = (secondFlags & 0x40) != 0;
+        if (splineVersion > 2) {
+            RequireSplineBytes(splineReader, 1);
+            const uint8_t mask = splineReader.ReadU8();
+            if (mask & 1) {
+                RequireSplineBytes(splineReader, 8);
+                s.preLoopBoundary = splineReader.ReadF64();
+            }
+            if (mask & 2) {
+                RequireSplineBytes(splineReader, 8);
+                s.postLoopBoundary = splineReader.ReadF64();
+            }
+        }
 
         if (s.preExtrapolationMode == ExtrapolationMode::Sloped) {
             RequireSplineBytes(splineReader, 8);
@@ -1577,6 +1592,10 @@ private:
             }
             RequireSplineBytes(splineReader, 4);
             uint32_t knotCount = splineReader.ReadU32();
+            const size_t knotBytes = 1 + 8 + 3 * SplineTypedValueSize(dataType) +
+                (s.curveType == CurveType::Hermite ? 0 : 16) + (splineVersion > 1 ? 1 : 0);
+            if (knotCount > (splineReader.Size() - splineReader.Pos()) / knotBytes)
+                throw std::runtime_error("Truncated USDC spline knots");
             s.knots.reserve(knotCount);
             for (uint32_t i = 0; i < knotCount; ++i) {
                 RequireSplineBytes(splineReader, 1 + 8);
@@ -1584,31 +1603,41 @@ private:
                 const bool dualValued = (knotFlags & 0x01) != 0;
                 const auto interpolation = DecodeSplineInterpolation(
                     static_cast<uint8_t>((knotFlags & 0x06) >> 1));
-                const CurveType knotCurveType =
-                    DecodeSplineCurveType((knotFlags & 0x08) != 0);
-
                 SplineKnot k;
+                k.dualValued = dualValued;
                 k.nextInterpolationMode = interpolation;
                 k.time = splineReader.ReadF64();
                 k.value = ReadSplineTypedValue(splineReader, dataType);
                 k.preValue = dualValued
                     ? ReadSplineTypedValue(splineReader, dataType)
                     : k.value;
-                if (knotCurveType != CurveType::Hermite) {
+                if (s.curveType != CurveType::Hermite) {
                     RequireSplineBytes(splineReader, 16);
                     k.preTangentWidth = splineReader.ReadF64();
                     k.postTangentWidth = splineReader.ReadF64();
                 }
                 k.preTangentSlope = ReadSplineTypedValue(splineReader, dataType);
                 k.postTangentSlope = ReadSplineTypedValue(splineReader, dataType);
-                s.knots.push_back(k);
+                if (splineVersion > 1) {
+                    RequireSplineBytes(splineReader, 1);
+                    const auto tag = splineReader.ReadU8();
+                    if ((tag & 0x0f) > 2 || (tag >> 4) > 2)
+                        throw std::runtime_error("Unsupported USDC spline tangent algorithm");
+                    k.preAlgorithm = static_cast<TangentAlgorithm>(tag & 0x0f);
+                    k.postAlgorithm = static_cast<TangentAlgorithm>(tag >> 4);
+                }
+                s.knots.push_back(std::move(k));
             }
         }
 
         uint64_t customDataCount = reader_.ReadU64();
         for (uint64_t i = 0; i < customDataCount; ++i) {
-            (void)reader_.ReadF64();
-            (void)ReadDictionary();
+            const double t = reader_.ReadF64();
+            auto data = ReadDictionary();
+            auto knot = std::lower_bound(s.knots.begin(), s.knots.end(), t,
+                [](const SplineKnot& k, double time) { return k.time < time; });
+            if (knot != s.knots.end() && knot->time == t)
+                knot->customData = std::make_shared<Dictionary>(std::move(data));
         }
 
         return Value(std::move(s));

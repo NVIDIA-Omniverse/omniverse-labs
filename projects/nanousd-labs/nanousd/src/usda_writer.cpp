@@ -537,9 +537,9 @@ static const char* ExtrapolationModeName(ExtrapolationMode m) {
     case ExtrapolationMode::Held:          return "held";
     case ExtrapolationMode::Linear:        return "linear";
     case ExtrapolationMode::Sloped:        return "sloped";
-    case ExtrapolationMode::LoopRepeat:    return "looprepeat";
-    case ExtrapolationMode::LoopReset:     return "loopreset";
-    case ExtrapolationMode::LoopOscillate: return "looposcillate";
+    case ExtrapolationMode::LoopRepeat:    return "loop repeat";
+    case ExtrapolationMode::LoopReset:     return "loop reset";
+    case ExtrapolationMode::LoopOscillate: return "loop oscillate";
     }
     return "held";
 }
@@ -554,11 +554,19 @@ static const char* InterpolationModeName(InterpolationMode m) {
     return "held";
 }
 
+// Only splines with new syntax need a newer header. Track this as
+// properties are written to avoid an extra pass over every spec.
+struct UsdaOutput : std::ostringstream {
+    unsigned minor = 0;
+};
+
 // Emit a Spline value in USDA syntax starting at the '{' on its own
 // line at the given indent. Only non-default fields are written,
 // keeping round-tripped output minimal and deterministic.
-static void WriteSplineBlock(std::ostringstream& out, const Spline& s,
+static void WriteSplineBlock(UsdaOutput& out, const Spline& s,
                               const std::string& indent) {
+    if (s.preLoopBoundary || s.postLoopBoundary) out.minor = 3;
+    else if (!out.minor && s.HasTangentAlgorithms()) out.minor = 1;
     const std::string ki = indent + "    ";
     out << "{\n";
 
@@ -567,16 +575,19 @@ static void WriteSplineBlock(std::ostringstream& out, const Spline& s,
         << ",\n";
 
     // Extrapolation clauses — emit only when non-default (Held, slope 0).
-    auto emitExtrap = [&](const char* side, ExtrapolationMode m, double slope) {
+    auto emitExtrap = [&](const char* side, ExtrapolationMode m, double slope,
+                          std::optional<double> boundary) {
         if (m == ExtrapolationMode::Held && slope == 0.0) return;
         out << ki << side << ": " << ExtrapolationModeName(m);
         if (m == ExtrapolationMode::Sloped) {
             out << "(" << FormatDouble(slope) << ")";
+        } else if (boundary) {
+            out << "(" << FormatDouble(*boundary) << ")";
         }
         out << ",\n";
     };
-    emitExtrap("pre",  s.preExtrapolationMode,  s.preExtrapolationSlope);
-    emitExtrap("post", s.postExtrapolationMode, s.postExtrapolationSlope);
+    emitExtrap("pre", s.preExtrapolationMode, s.preExtrapolationSlope, s.preLoopBoundary);
+    emitExtrap("post", s.postExtrapolationMode, s.postExtrapolationSlope, s.postLoopBoundary);
 
     // Loop parameters — only if any field diverges from defaults.
     const auto& lp = s.loopParameters;
@@ -597,27 +608,31 @@ static void WriteSplineBlock(std::ostringstream& out, const Spline& s,
               [](const SplineKnot& a, const SplineKnot& b) {
                   return a.time < b.time;
               });
+    auto writeTangent = [&](double width, double slope, TangentAlgorithm algorithm) {
+        out << " (";
+        if (s.curveType != CurveType::Hermite)
+            out << FormatDouble(width) << ", ";
+        out << FormatDouble(slope);
+        if (algorithm == TangentAlgorithm::AutoEase) out << ", autoEase";
+        if (algorithm == TangentAlgorithm::Custom) out << ", custom";
+        out << ")";
+    };
+    InterpolationMode previous = InterpolationMode::Curve;
     for (const auto& k : sorted) {
-        out << ki << FormatDouble(k.time) << ": " << FormatDouble(k.value);
-        if (k.preValue != k.value) {
-            out << " & " << FormatDouble(k.preValue);
+        out << ki << FormatDouble(k.time) << ": ";
+        if (k.IsDual()) out << FormatDouble(k.preValue) << " & ";
+        out << FormatDouble(k.value);
+        if (previous == InterpolationMode::Curve) {
+            out << "; pre";
+            writeTangent(k.preTangentWidth, k.preTangentSlope, k.preAlgorithm);
         }
-        if (k.preTangentSlope != 0.0 || k.preTangentWidth != 0.0) {
-            out << "; pre (" << FormatDouble(k.preTangentSlope) << ", "
-                << FormatDouble(k.preTangentWidth) << ")";
-        }
-        bool hasPostTangent = (k.postTangentSlope != 0.0 ||
-                                k.postTangentWidth != 0.0);
-        bool hasInterp = (k.nextInterpolationMode != InterpolationMode::Held);
-        if (hasPostTangent || hasInterp) {
-            out << "; post";
-            if (hasInterp) out << " " << InterpolationModeName(k.nextInterpolationMode);
-            if (hasPostTangent) {
-                out << " (" << FormatDouble(k.postTangentSlope) << ", "
-                    << FormatDouble(k.postTangentWidth) << ")";
-            }
-        }
+        out << "; post " << InterpolationModeName(k.nextInterpolationMode);
+        if (k.nextInterpolationMode == InterpolationMode::Curve)
+            writeTangent(k.postTangentWidth, k.postTangentSlope, k.postAlgorithm);
+        if (k.customData && !k.customData->empty())
+            out << "; " << FormatDictionary(*k.customData, ki);
         out << ",\n";
+        previous = k.nextInterpolationMode;
     }
 
     out << indent << "}\n";
@@ -767,17 +782,17 @@ static void WriteOrder(std::ostringstream& out, const Spec& spec, const Token& f
     out << "]\n";
 }
 
-static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
+static void WritePrimByPath(UsdaOutput& out, const Layer& layer,
                             const Path& primPath, const std::string& primName,
                             const Spec& spec, const std::string& indent);
-static void WriteAttributeByName(std::ostringstream& out,
+static void WriteAttributeByName(UsdaOutput& out,
                                  const std::string& propName,
                                  const Spec& spec, const std::string& indent);
 static void WriteRelationshipByName(std::ostringstream& out,
                                     const std::string& propName,
                                     const Spec& spec, const std::string& indent);
 
-static void WritePrimByPath(std::ostringstream& out, const Layer& layer,
+static void WritePrimByPath(UsdaOutput& out, const Layer& layer,
                             const Path& primPath, const std::string& primName,
                             const Spec& spec, const std::string& indent) {
     // Specifier keyword
@@ -875,7 +890,7 @@ static void WritePathListValue(std::ostringstream& out, const Value& field) {
     }
 }
 
-static void WriteAttributeByName(std::ostringstream& out,
+static void WriteAttributeByName(UsdaOutput& out,
                                  const std::string& propName,
                                  const Spec& spec, const std::string& indent) {
     // Type name
@@ -1016,14 +1031,15 @@ static void WriteRelationshipByName(std::ostringstream& out,
 static void WriteLayerMetadata(std::ostringstream& out, const Spec& layerSpec) {
     bool hasAny = false;
     for (const auto& [name, val] : layerSpec.GetFields()) {
-        if (name != FieldNames::primOrder) hasAny = true;
+        if (name != FieldNames::primOrder && name != FieldNames::primChildren)
+            hasAny = true;
     }
 
     if (!hasAny) return;
 
     out << "(\n";
     for (const auto& [name, val] : layerSpec.GetFields()) {
-        if (name == FieldNames::primOrder) continue;
+        if (name == FieldNames::primOrder || name == FieldNames::primChildren) continue;
         if (name == FieldNames::comment) {
             out << "    " << FormatValue(val) << "\n";
         } else if (name == FieldNames::documentation) {
@@ -1059,8 +1075,10 @@ static void WriteLayerMetadata(std::ostringstream& out, const Spec& layerSpec) {
 // ============================================================
 
 std::string WriteUsda(const Layer& layer) {
-    std::ostringstream out;
-    out << "#usda 1.0\n";
+    UsdaOutput out;
+    out << "#usda 1.";
+    const auto minorPos = out.tellp();
+    out << "0\n";
 
     // Layer metadata
     WriteLayerMetadata(out, layer.GetLayerSpec());
@@ -1078,6 +1096,10 @@ std::string WriteUsda(const Layer& layer) {
         }
     }
 
+    if (out.minor) {
+        out.seekp(minorPos);
+        out << out.minor;
+    }
     return out.str();
 }
 

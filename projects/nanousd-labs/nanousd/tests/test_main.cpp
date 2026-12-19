@@ -1470,14 +1470,14 @@ def "anim"
         pre: held,
         post: sloped(2.5),
         loop: (3.4, 5.7, 0, 4, -22.3),
-        0: 0 & 9 ; pre (-0.5, 1); post curve (1, 2),
+        0: 9 & 0 ; pre (1, -0.5); post curve (2, 1),
         5: 10 ; post linear,
         10: 20,
     }
 
     float weight.spline = {
         hermite,
-        0: 0; post (1, 0),
+        0: 0; post curve (1),
         1: 1,
     }
 }
@@ -1525,7 +1525,7 @@ def "anim"
     assert(k2.preValue == 20.0);
     assert(k2.nextInterpolationMode == InterpolationMode::Held);
 
-    // Second spline — hermite curve type, implicit interp mode.
+    // Second spline has Hermite tangents with just a slope.
     const Spline* s2 = GetSplineAtPath(res.layer, "/anim.weight");
     assert(s2);
     assert(s2->curveType == CurveType::Hermite);
@@ -1549,9 +1549,9 @@ def "anim"
         pre: linear,
         post: sloped(3.25),
         loop: (1, 10, 2, 3, 0.5),
-        0: 0 & -1; pre (0.5, 1); post curve (1, 1.5),
+        0: -1 & 0; pre (0.5); post curve (1),
         5: 10; post held,
-        10: 100 & 99,
+        10: 99 & 100,
     }
 }
 )";
@@ -1680,9 +1680,9 @@ def "anim"
         pre: linear,
         post: sloped(3.25),
         loop: (1, 10, 2, 3, 0.5),
-        0: 0 & -1; pre (0.5, 1); post curve (1, 1.5),
+        0: -1 & 0; pre (0.5); post curve (1),
         5: 10; post held,
-        10: 100 & 99,
+        10: 99 & 100,
     }
 }
 )";
@@ -2002,9 +2002,7 @@ void TestSplineEvalDualValueKnot() {
     std::cout << "  Spline eval dual-value knot (pre vs value): OK\n";
 }
 
-// Pre/post extrapolation modes: None / Held / Linear (using the
-// edge knot's own pre/post-tangent slopes) / Sloped (using the
-// spline's authored extrapolation slope).
+// Extrapolation uses the adjacent segment or an explicit slope.
 void TestSplineEvalExtrapolation() {
     // Baseline single-segment spline.
     auto build = [](ExtrapolationMode preMode, double preSlope,
@@ -2014,8 +2012,7 @@ void TestSplineEvalExtrapolation() {
         s.preExtrapolationSlope = preSlope;
         s.postExtrapolationMode  = postMode;
         s.postExtrapolationSlope = postSlope;
-        // Edge knots have their own pre/post tangent slopes used by
-        // ExtrapolationMode::Linear.
+        // These unused tangents must not tilt a held segment.
         SplineKnot a{ 0.0, /*preSlope=*/2.0, 0.0, 0.0, 0.0,
                      InterpolationMode::Held, 10.0, 10.0};
         SplineKnot b{10.0, 0.0, 0.0, /*postSlope=*/3.0, 0.0,
@@ -2039,15 +2036,25 @@ void TestSplineEvalExtrapolation() {
         assert(vpre  && *vpre->Get<Double>()  == 10.0);
         assert(vpost && *vpost->Get<Double>() == 50.0);
     }
-    // Linear — use the edge knot's own tangent slope.
+    // OpenUSD 26.11 continues the slope of the adjacent segment.
     {
         auto s = build(ExtrapolationMode::Linear, 0, ExtrapolationMode::Linear, 0);
-        // preValue=10 at t=0, preTangentSlope=2 → at t=-5 value = 10 + 2*(-5-0) = 0.
-        auto vpre = EvaluateSpline(s, -5.0);
-        assert(vpre && std::abs(*vpre->Get<Double>() - 0.0) < 1e-9);
-        // value=50 at t=10, postTangentSlope=3 → at t=15 value = 50 + 3*(15-10) = 65.
-        auto vpost = EvaluateSpline(s, 15.0);
-        assert(vpost && std::abs(*vpost->Get<Double>() - 65.0) < 1e-9);
+        auto pre = EvaluateSpline(s, -5.0);
+        auto post = EvaluateSpline(s, 15.0);
+        assert(pre && *pre->Get<Double>() == 10.0);
+        assert(post && *post->Get<Double>() == 50.0);
+        s.knots[0].nextInterpolationMode = InterpolationMode::Linear;
+        pre = EvaluateSpline(s, -5.0);
+        post = EvaluateSpline(s, 15.0);
+        assert(pre && *pre->Get<Double>() == -10.0);
+        assert(post && *post->Get<Double>() == 70.0);
+        s.knots[0].nextInterpolationMode = InterpolationMode::Curve;
+        s.knots[0].postTangentSlope = 2;
+        s.knots[1].preTangentSlope = 3;
+        pre = EvaluateSpline(s, -5.0);
+        post = EvaluateSpline(s, 15.0);
+        assert(pre && *pre->Get<Double>() == 0.0);
+        assert(post && *post->Get<Double>() == 65.0);
     }
     // Sloped — use the spline's authored slope, ignoring edge knot tangents.
     {
@@ -2091,11 +2098,11 @@ void TestSplineBakeToTimeSamples() {
     s.knots.push_back(SplineKnot{20.0, 0, 0, 0, 0, InterpolationMode::Held,  20.0, 20.0});
 
     auto dict = BakeSplineToTimeSamples(s, {0.0, 5.0, 10.0, 15.0, 20.0});
-    // t=0,5 in linear segment; t=10,20 on knots; t=15 in `none` segment (skipped).
-    assert(dict.size() == 4);
+    // The block covers [10, 20), including its first knot.
+    assert(dict.size() == 3);
     assert(dict.count(std::to_string(0.0)));
     assert(dict.count(std::to_string(5.0)));
-    assert(dict.count(std::to_string(10.0)));
+    assert(!dict.count(std::to_string(10.0)));
     assert(dict.count(std::to_string(20.0)));
     assert(!dict.count(std::to_string(15.0)));
     std::cout << "  BakeSplineToTimeSamples skips none-segments: OK\n";
@@ -2239,10 +2246,8 @@ void TestSplineLoopOscillate() {
     std::cout << "  Spline loop-oscillate outer extrap: OK\n";
 }
 
-// Inner loops (§12.5.3.4.2): proto [0, 10] with numPostLoops=2,
-// valueOffset=100. At t=5 (inside proto) → authored 5. At t=15
-// (first post-copy, offset 5 into proto) → 5 + 100 = 105. At t=25
-// (second post-copy) → 5 + 200 = 205.
+// The prototype is half-open. Its next endpoint echoes the first knot
+// with the offset applied, as in OpenUSD's TsSpline::Eval.
 void TestSplineInnerLoopsPost() {
     Spline s;
     s.loopParameters.protoStart  = 0.0;
@@ -2255,9 +2260,9 @@ void TestSplineInnerLoopsPost() {
     auto v5  = EvaluateSpline(s, 5.0);
     auto v15 = EvaluateSpline(s, 15.0);
     auto v25 = EvaluateSpline(s, 25.0);
-    assert(v5  && std::abs(*v5->Get<Double>()  -   5.0) < 1e-9);
-    assert(v15 && std::abs(*v15->Get<Double>() - 105.0) < 1e-9);
-    assert(v25 && std::abs(*v25->Get<Double>() - 205.0) < 1e-9);
+    assert(v5  && std::abs(*v5->Get<Double>()  -  50.0) < 1e-9);
+    assert(v15 && std::abs(*v15->Get<Double>() - 150.0) < 1e-9);
+    assert(v25 && std::abs(*v25->Get<Double>() - 250.0) < 1e-9);
     std::cout << "  Spline inner loops (post) apply valueOffset per copy: OK\n";
 }
 
@@ -2273,12 +2278,12 @@ void TestSplineInnerLoopsPre() {
     s.knots.push_back(SplineKnot{ 0.0, 0, 0, 0, 0, InterpolationMode::Linear,  0.0,  0.0});
     s.knots.push_back(SplineKnot{10.0, 0, 0, 0, 0, InterpolationMode::Linear, 10.0, 10.0});
 
-    // t=-5 (first pre-copy) → effective 5, delta=-100 → -95.
+    // The first pre-copy interpolates from -100 to 0.
     auto v = EvaluateSpline(s, -5.0);
-    assert(v && std::abs(*v->Get<Double>() - (-95.0)) < 1e-9);
-    // t=-15 (second pre-copy) → effective 5, delta=-200 → -195.
+    assert(v && std::abs(*v->Get<Double>() - (-50.0)) < 1e-9);
+    // The second pre-copy interpolates from -200 to -100.
     auto v2 = EvaluateSpline(s, -15.0);
-    assert(v2 && std::abs(*v2->Get<Double>() - (-195.0)) < 1e-9);
+    assert(v2 && std::abs(*v2->Get<Double>() - (-150.0)) < 1e-9);
     std::cout << "  Spline inner loops (pre) apply valueOffset per copy: OK\n";
 }
 
@@ -11326,6 +11331,62 @@ def Scope "Geo"
     std::cout << "  Flatten bakes spline to sampled timeSamples: OK\n";
 }
 
+// File export keeps editable curves. The explicit bake above remains
+// available to consumers that only understand samples.
+void TestExportKeepsSplineData() {
+    auto parsed = ParseUsda(R"(#usda 1.3
+
+def Scope "Motion"
+{
+    double radius = 7
+    double radius.spline = {
+        bezier,
+        0: 0; post curve (2, 1.5); { int rank = 3 },
+        6: 12 & 12; pre (2, 0); post held; { int rank = 7 },
+    }
+    float speed.spline = {
+        pre: loop repeat(6),
+        post: loop repeat(0),
+        0: 2; post curve (2, 0, autoEase),
+        6: 11; pre (2, 0, autoEase); post held,
+    }
+}
+)");
+    assert(parsed.success);
+    auto stage = Stage::CreateFromComposedLayer(std::move(parsed.layer));
+    const auto flat = FlattenStageForExport(stage);
+    const auto bytes = WriteUsdc(flat);
+    assert(bytes.size() > 9 && bytes[9] == 15);
+    auto binary = ParseUsdc(bytes.data(), bytes.size());
+    assert(binary.success);
+    const auto text = WriteUsda(binary.layer);
+    assert(text.find("#usda 1.3") == 0);
+    auto saved = ParseUsda(text);
+    assert(saved.success);
+
+    const auto* speed = GetSplineAtPath(saved.layer, "/Motion.speed");
+    assert(speed && speed->preLoopBoundary == 6 && speed->postLoopBoundary == 0);
+    assert(speed->knots.size() == 2);
+    assert(speed->knots.front().postAlgorithm == TangentAlgorithm::AutoEase);
+    assert(speed->knots.back().preAlgorithm == TangentAlgorithm::AutoEase);
+    const auto* radius = GetSplineAtPath(saved.layer, "/Motion.radius");
+    assert(radius && radius->knots.size() == 2 && radius->knots.back().IsDual());
+    for (const auto& k : radius->knots) {
+        assert(k.customData);
+        const auto* rank = k.customData->at("rank").Get<Int>();
+        assert(rank && *rank == (k.time == 0 ? 3 : 7));
+    }
+    auto reopened = Stage::CreateFromComposedLayer(std::move(saved.layer));
+    auto attr = reopened.GetPrimAtPath(Path::Parse("/Motion")).GetAttribute(Token("radius"));
+    // OpenUSD 26.11 gives 7.125 at frame 3. Baking just the endpoints gives 6.
+    auto mid = attr.Get(UsdTimeCode(3.0));
+    assert(mid.found && mid.value.Get<Double>());
+    assert(std::abs(*mid.value.Get<Double>() - 7.125) < 1e-12);
+    auto def = attr.Get(UsdTimeCode::Default());
+    assert(def.found && def.value.Get<Double>() && *def.value.Get<Double>() == 7.0);
+    std::cout << "  Spline file export and evaluation: OK\n";
+}
+
 void TestFlattenSamplesClipValues() {
     auto stage = Stage::Open("tests/clips/stage_clips_simple.usda");
     assert(stage.IsValid());
@@ -11729,6 +11790,7 @@ int main() {
     TestFlattenAbsoluteAssetUri();
     TestFlattenSamplesStrongDefaultOverWeakTimeSamples();
     TestFlattenBakesSplineToTimeSamples();
+    TestExportKeepsSplineData();
     TestFlattenSamplesClipValues();
     TestStageClipCachePersists();
     TestClipsAutoManifestIncludesAllClipAttrs();

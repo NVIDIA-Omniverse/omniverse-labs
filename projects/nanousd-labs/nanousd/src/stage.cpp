@@ -1284,36 +1284,20 @@ UsdResolvedValue UsdAttribute::Get(UsdTimeCode time, UsdInterpolationType interp
                         }
                     }
                 }
-                // Priority 2: spline (§12.5.3). A `none` segment or
-                // a `none` extrapolation boundary returns nullopt and
-                // falls through to the opinion's default below — per
-                // §7.4.2.4.2 the `none` interp mode represents an
-                // explicit value block across that segment.
-                //
-                // Spline storage is always double (spec §7.4.2.4 allows
-                // half/float/double; we widen at parse). Narrow back to
-                // the attribute's authored typeName before returning so
-                // callers that do Get<Float>() / Get<Half>() see the
-                // expected concrete type.
-                auto* splineField = spec->GetField(FieldNames::spline);
-                if (splineField && !splineField->IsBlock()) {
-                    if (const auto* s = splineField->Get<Spline>()) {
-                        auto v = EvaluateSpline(*s, queryTime);
-                        if (v) {
-                            if (auto* d = v->Get<Double>()) {
-                                if (auto* tn = spec->GetField(FieldNames::typeName)) {
-                                    if (auto* tok = tn->Get<Token>()) {
-                                        const auto& name = tok->GetString();
-                                        if (name == "float")
-                                            return {Value(static_cast<Float>(*d)), true};
-                                        if (name == "half")
-                                            return {Value(Half(static_cast<float>(*d))), true};
-                                    }
-                                }
-                            }
-                            return {std::move(*v), true};
-                        }
-                    }
+                // A value block on a spline masks the default and all
+                // weaker opinions at this time.
+                const auto* field = spec->GetField(FieldNames::spline);
+                if (const auto* curve = field ? field->Get<Spline>() : nullptr) {
+                    auto value = EvaluateSpline(*curve, queryTime);
+                    if (!value) return {};
+                    const auto type = GetTypeName();
+                    const double v = *value->Get<Double>();
+                    if (type.GetString() == "float") return {Value(static_cast<Float>(v)), true};
+                    if (type.GetString() == "half") return {Value(Half(static_cast<float>(v))), true};
+                    if (type.GetString() == "timecode")
+                        return {Value(v * entry.retiming.scale + entry.retiming.offset, nullptr), true};
+                    if (type.GetString() == "duration") return {Value(v * entry.retiming.scale), true};
+                    return {std::move(*value), true};
                 }
                 auto* authored = spec->GetField(FieldNames::defaultValue);
                 if (authored) {
@@ -3940,12 +3924,49 @@ static void CollectClipSampleTimes(const CompositionGraph& graph,
     }
 }
 
+static Spline RetimeSpline(Spline curve, const Retiming& timing, const Token& type) {
+    if (timing.scale == 1.0 && timing.offset == 0.0) return curve;
+    const bool absolute = type.GetString() == "timecode";
+    const bool timeValued = absolute || type.GetString() == "duration";
+    auto value = [&](double v) {
+        return absolute ? ForwardRetimedTime(v, timing) : v * timing.scale;
+    };
+    for (auto& knot : curve.knots) {
+        knot.time = ForwardRetimedTime(knot.time, timing);
+        knot.preTangentWidth *= timing.scale;
+        knot.postTangentWidth *= timing.scale;
+        if (timeValued) {
+            knot.value = value(knot.value);
+            knot.preValue = value(knot.preValue);
+        } else {
+            knot.preTangentSlope /= timing.scale;
+            knot.postTangentSlope /= timing.scale;
+        }
+    }
+    if (!timeValued) {
+        curve.preExtrapolationSlope /= timing.scale;
+        curve.postExtrapolationSlope /= timing.scale;
+    }
+    if (curve.preLoopBoundary)
+        curve.preLoopBoundary = ForwardRetimedTime(*curve.preLoopBoundary, timing);
+    if (curve.postLoopBoundary)
+        curve.postLoopBoundary = ForwardRetimedTime(*curve.postLoopBoundary, timing);
+    auto& loop = curve.loopParameters;
+    if (loop.protoStart < loop.protoEnd) {
+        loop.protoStart = ForwardRetimedTime(loop.protoStart, timing);
+        loop.protoEnd = ForwardRetimedTime(loop.protoEnd, timing);
+        if (timeValued) loop.valueOffset *= timing.scale;
+    }
+    return curve;
+}
+
 static Dictionary FlattenTimeSamples(
         const CompositionGraph& graph,
         const PrimIndex* primIdx,
         const Path& attrPath,
         const UsdAttribute& attr,
-        const AssetResolver& resolver) {
+        const AssetResolver& resolver,
+        Spec* keepSpline) {
     if (!primIdx) return {};
     std::vector<double> times;
     Dictionary result;
@@ -3968,7 +3989,19 @@ static Dictionary FlattenTimeSamples(
                     ResolveAssetValuesInDict(result, graph.layerPaths[entry.layerIndex],
                                              resolver);
                 }
+                // Keep a resolved curve only if no stronger samples,
+                // default or clip already supplies this attribute.
+                if (keepSpline && result.empty() && entry.retiming.scale > 0.0) {
+                    const auto* field = spec->GetField(FieldNames::spline);
+                    const auto* curve = field ? field->Get<Spline>() : nullptr;
+                    if (curve) {
+                        keepSpline->SetField(FieldNames::spline,
+                            Value(RetimeSpline(*curve, entry.retiming, attr.GetTypeName())));
+                        return {};
+                    }
+                }
                 strongerValue = spec->HasField(FieldNames::defaultValue);
+                if (keepSpline && (strongerValue || !result.empty())) return result;
             }
             CollectTimeSampleTimes(*spec, entry.retiming, times);
             CollectSplineKnotTimes(*spec, entry.retiming, times);
@@ -4039,7 +4072,7 @@ static Path FlattenedPath(const Path& path, const PathMap<Path>& roots) {
     return path.IsPropertyPath() ? prim.AppendProperty(path.GetPropertyName()) : prim;
 }
 
-Layer FlattenStage(const Stage& stage) {
+static Layer FlattenStageImpl(const Stage& stage, bool keepSplines) {
     Layer flat;
 
     if (!stage.IsValid()) return flat;
@@ -4305,7 +4338,8 @@ Layer FlattenStage(const Stage& stage) {
                     flatAttrSpec.SetField(FieldNames::defaultValue, std::move(*def));
                 }
 
-                auto samples = FlattenTimeSamples(graph, primIdx, propPath, attr, resolver);
+                auto samples = FlattenTimeSamples(graph, primIdx, propPath, attr,
+                    resolver, keepSplines ? &flatAttrSpec : nullptr);
                 if (!samples.empty()) {
                     flatAttrSpec.SetField(FieldNames::timeSamples, Value(std::move(samples)));
                 }
@@ -4326,6 +4360,14 @@ Layer FlattenStage(const Stage& stage) {
     }
 
     return flat;
+}
+
+Layer FlattenStage(const Stage& stage) {
+    return FlattenStageImpl(stage, false);
+}
+
+Layer FlattenStageForExport(const Stage& stage) {
+    return FlattenStageImpl(stage, true);
 }
 
 } // namespace nanousd

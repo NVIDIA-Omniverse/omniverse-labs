@@ -437,6 +437,8 @@ private:
         Double = 1,
         Float = 2,
         Half = 3,
+        TimeCode = 4,
+        Duration = 5,
     };
 
     void RequireCrateMinor(uint8_t minor) {
@@ -472,6 +474,8 @@ private:
             }
         }
 
+        if (typeName == "timecode") return SplineCrateDataType::TimeCode;
+        if (typeName == "duration") return SplineCrateDataType::Duration;
         if (typeName == "half") return SplineCrateDataType::Half;
         if (typeName == "float") return SplineCrateDataType::Float;
         return SplineCrateDataType::Double;
@@ -960,7 +964,7 @@ private:
         return MakeOffsetRep(CrateTypeId::Dictionary, offset);
     }
 
-    // Spline byte-stream helpers for Crate v0.12.0.
+    // Spline byte streams start at Crate v0.12.0.
     static uint8_t EncodeSplineCurveType(CurveType curveType) {
         return curveType == CurveType::Hermite ? 1u : 0u;
     }
@@ -1014,8 +1018,19 @@ private:
         size_t offset = valueData_.Pos();
 
         BinaryWriter splineBytes;
-        const uint8_t firstFlags =
-            0x01u
+        uint8_t version = 1;
+        if (dataType == SplineCrateDataType::Duration) {
+            version = 4;
+            RequireCrateMinor(16);
+        } else if (dataType == SplineCrateDataType::TimeCode ||
+                   s.preLoopBoundary || s.postLoopBoundary) {
+            version = 3;
+            RequireCrateMinor(15);
+        } else if (s.HasTangentAlgorithms()) {
+            version = 2;
+            RequireCrateMinor(13);
+        }
+        const uint8_t firstFlags = version
             | static_cast<uint8_t>(static_cast<uint8_t>(dataType) << 4)
             | static_cast<uint8_t>(EncodeSplineCurveType(s.curveType) << 7);
         splineBytes.WriteU8(firstFlags);
@@ -1027,6 +1042,11 @@ private:
                 EncodeSplineExtrapolation(s.postExtrapolationMode) << 3)
             | static_cast<uint8_t>(hasLoop ? 0x40u : 0u);
         splineBytes.WriteU8(secondFlags);
+        if (version > 2) {
+            splineBytes.WriteU8((s.preLoopBoundary ? 1u : 0u) | (s.postLoopBoundary ? 2u : 0u));
+            if (s.preLoopBoundary) splineBytes.WriteF64(*s.preLoopBoundary);
+            if (s.postLoopBoundary) splineBytes.WriteF64(*s.postLoopBoundary);
+        }
 
         if (s.preExtrapolationMode == ExtrapolationMode::Sloped) {
             splineBytes.WriteF64(s.preExtrapolationSlope);
@@ -1048,7 +1068,7 @@ private:
         splineBytes.WriteU32(static_cast<uint32_t>(s.knots.size()));
 
         for (const auto& k : s.knots) {
-            const bool dualValued = k.preValue != k.value;
+            const bool dualValued = k.IsDual();
             uint8_t knotFlags = 0;
             if (dualValued) knotFlags |= 0x01u;
             knotFlags |= static_cast<uint8_t>(
@@ -1068,11 +1088,23 @@ private:
             }
             WriteSplineTypedValue(splineBytes, dataType, k.preTangentSlope);
             WriteSplineTypedValue(splineBytes, dataType, k.postTangentSlope);
+            if (version > 1) {
+                splineBytes.WriteU8(static_cast<uint8_t>(k.preAlgorithm) |
+                    (static_cast<uint8_t>(k.postAlgorithm) << 4));
+            }
         }
 
         valueData_.WriteU64(static_cast<uint64_t>(splineBytes.data.size()));
         valueData_.WriteBytes(splineBytes.data.data(), splineBytes.data.size());
-        valueData_.WriteU64(0);  // per-knot custom data count
+        const auto hasData = [](const SplineKnot& k) {
+            return k.customData && !k.customData->empty();
+        };
+        valueData_.WriteU64(std::count_if(s.knots.begin(), s.knots.end(), hasData));
+        for (const auto& k : s.knots) {
+            if (!hasData(k)) continue;
+            valueData_.WriteF64(k.time);
+            WriteDictionaryAt(*k.customData);
+        }
         return MakeOffsetRep(CrateTypeId::Splines, offset);
     }
 
